@@ -36,10 +36,14 @@ pub fn build_request(cfg: &Config) -> String {
     let mut q = String::from("{");
     for (i, stop) in cfg.stops.iter().enumerate() {
         // Con il filtro sulle linee servono più passaggi per trovarne abbastanza.
-        let n = if stop.lines.is_empty() { cfg.max_departures as u32 + 2 } else { 30 };
+        let n = if stop.lines.is_empty() {
+            cfg.max_departures as u32 + 2
+        } else {
+            30
+        };
         let _ = write!(
             q,
-            "s{i}:stop(id:\\\"gtt:{code}\\\"){{name stoptimesWithoutPatterns(numberOfDepartures:{n},omitNonPickups:true){{realtime realtimeDeparture serviceDay headsign trip{{route{{shortName}}}}}}}} ",
+            "s{i}:stop(id:\\\"gtt:{code}\\\"){{stoptimesWithoutPatterns(numberOfDepartures:{n},omitNonPickups:true){{realtime realtimeDeparture serviceDay headsign trip{{route{{shortName}}}}}}}} ",
             code = stop.code,
         );
     }
@@ -54,7 +58,6 @@ struct Response {
 
 #[derive(Deserialize)]
 struct StopResp {
-    name: Option<String>,
     #[serde(rename = "stoptimesWithoutPatterns", default)]
     times: Vec<StopTime>,
 }
@@ -93,7 +96,7 @@ pub fn parse_response(cfg: &Config, body: &[u8]) -> Result<Vec<Board>, serde_jso
         .map(|(i, stop)| {
             let found = data.remove(&format!("s{i}")).flatten();
             let unknown = found.is_none();
-            let (official, times) = found.map(|s| (s.name, s.times)).unwrap_or((None, Vec::new()));
+            let times = found.map(|s| s.times).unwrap_or_default();
 
             let mut departures: Vec<Departure> = times
                 .into_iter()
@@ -110,11 +113,7 @@ pub fn parse_response(cfg: &Config, body: &[u8]) -> Result<Vec<Board>, serde_jso
             departures.sort_by_key(|d| d.unix);
             departures.truncate(cfg.max_departures as usize);
 
-            let title = if !stop.name.is_empty() {
-                stop.name.clone()
-            } else {
-                official.map(|n| title_case(&n)).unwrap_or_else(|| format!("Palina {}", stop.code))
-            };
+            let title = format!("{}", stop.code);
 
             Board {
                 code: stop.code.clone(),
@@ -144,5 +143,9 @@ pub fn title_case(s: &str) -> String {
 
 /// Destinazione leggibile: "PARELLA, PIAZZA CAMPANELLA" -> "Parella, Piazza Campanella".
 pub fn pretty_headsign(s: &str) -> String {
-    if s.is_empty() { "-".to_string() } else { title_case(s) }
+    if s.is_empty() {
+        "-".to_string()
+    } else {
+        title_case(s)
+    }
 }

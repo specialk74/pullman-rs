@@ -42,8 +42,9 @@ a ogni aggiornamento, i passaggi di ogni palina.
 
 ## Display
 
-- **OLED (C3):** riga 1 nome della palina e ora (`!` se l'ultimo aggiornamento è
-  fallito); poi un passaggio per riga: `linea  minuti orario`. `~` davanti ai minuti =
+- **OLED (C3):** font 7x13 grassetto; riga 1 "#NNN" (numero di palina) e ora (`!` se
+  l'ultimo aggiornamento è fallito); poi due passaggi, uno per riga: `linea  minuti` (l'orario oltre i 99
+  minuti). `~` davanti ai minuti =
   orario solo programmato, senza tempo reale.
 - **LCD (S3):** una pagina per palina con linea, destinazione, orario e minuti mancanti
   (verdi se in tempo reale).
