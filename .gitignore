@@ -24,3 +24,10 @@ target/
 
 # Ignore .DS_Store file in mac
 **/.DS_Store
+
+# Configurazione del dispositivo: contiene le password del Wi-Fi
+/device.env
+*.env
+!device.env.example
+*.pem
+

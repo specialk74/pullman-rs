@@ -1,15 +1,24 @@
-# Keep compilation settings in this file and user/runtime settings in `esp-config.toml`.
+# Impostazioni di compilazione; quelle di runtime sono in esp-config.toml.
 include = ["esp-config.toml"]
 
+# Compila, flasha e apre il monitor seriale (toolchain `esp`, vedi rust-toolchain.toml):
+#   Waveshare ESP32-S3-Touch-LCD-2:      cargo s3
+#   ESP32-C3 con OLED 0,42" (72x40):     cargo c3
+# Solo compilazione: cargo build-s3 / cargo build-c3
+[alias]
+s3       = "run --release --features esp32s3 --target xtensa-esp32s3-none-elf"
+build-s3 = "build --release --features esp32s3 --target xtensa-esp32s3-none-elf"
+c3       = "run --release --features esp32c3 --target riscv32imc-unknown-none-elf"
+build-c3 = "build --release --features esp32c3 --target riscv32imc-unknown-none-elf"
+
 [target.xtensa-esp32s3-none-elf]
-runner = "espflash flash --monitor --chip esp32s3"
+runner    = "espflash flash --monitor --chip esp32s3"
+rustflags = ["-C", "link-arg=-nostartfiles"]
 
-[build]
-rustflags = [
-  "-C", "link-arg=-nostartfiles",
-]
-
-target = "xtensa-esp32s3-none-elf"
+[target.riscv32imc-unknown-none-elf]
+runner    = "espflash flash --monitor --chip esp32c3"
+# per avere i backtrace (esp-backtrace)
+rustflags = ["-C", "force-frame-pointers"]
 
 [unstable]
-build-std = ["core"]
+build-std = ["alloc", "core"]

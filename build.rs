@@ -1,6 +1,32 @@
+//! Oltre al linker (come il template di esp-generate), legge `device.env`: la configurazione
+//! del tabellone (Wi-Fi, paline, linee), che finisce nel binario come variabili d'ambiente di
+//! compilazione (`env!` in src/config.rs). Stesso sistema del firmware di cronotermo.
+//! `DEVICE_ENV=altro.env` usa un altro file.
+
+use std::collections::BTreeMap;
+
+/// Chiavi di `device.env`; quelle con valore di default sono facoltative.
+const KEYS: &[(&str, Option<&str>)] = &[
+    ("WIFI_SSID", None),
+    ("WIFI_PASSWORD", Some("")),
+    ("WIFI_SSID2", Some("")),
+    ("WIFI_PASSWORD2", Some("")),
+    ("STOP1", None),
+    ("STOP2", Some("")),
+    ("STOP3", Some("")),
+    ("STOP4", Some("")),
+    ("STOP5", Some("")),
+    ("STOP6", Some("")),
+    ("REFRESH_SECS", Some("30")),
+    ("MAX_DEPARTURES", Some("6")),
+];
+
 fn main() {
     linker_be_nice();
-    check_xtensa_linker_available();
+    device_config();
+    if std::env::var("TARGET").unwrap_or_default().starts_with("xtensa") {
+        check_xtensa_linker_available();
+    }
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
 }
@@ -125,8 +151,99 @@ fn linker_be_nice() {
         std::process::exit(0);
     }
 
+    // gcc (Xtensa) vuole l'opzione del linker con -Wl, rust-lld (RISC-V) senza
+    let prefix = if std::env::var("TARGET").unwrap_or_default().starts_with("xtensa") {
+        "-Wl,"
+    } else {
+        ""
+    };
     println!(
-        "cargo:rustc-link-arg=-Wl,--error-handling-script={}",
+        "cargo:rustc-link-arg={prefix}--error-handling-script={}",
         std::env::current_exe().unwrap().display()
     );
+}
+
+fn device_config() {
+    let path = std::env::var("DEVICE_ENV").unwrap_or_else(|_| "device.env".into());
+    println!("cargo:rerun-if-env-changed=DEVICE_ENV");
+    println!("cargo:rerun-if-changed={path}");
+    let content = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!("{path}: {e}\nCopia device.env.example in device.env e completalo.")
+    });
+
+    let mut values = BTreeMap::new();
+    for (n, line) in content.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .unwrap_or_else(|| panic!("{path}:{}: manca '=' in \"{line}\"", n + 1));
+        let k = k.trim();
+        assert!(KEYS.iter().any(|(name, _)| *name == k), "{path}:{}: chiave sconosciuta {k}", n + 1);
+        values.insert(k.to_string(), v.trim().trim_matches('"').to_string());
+    }
+
+    let mut get = |k: &str, default: Option<&str>| -> String {
+        match (values.remove(k), default) {
+            (Some(v), _) if !v.is_empty() => v,
+            (_, Some(d)) => d.to_string(),
+            _ => panic!("{path}: manca {k}"),
+        }
+    };
+    let mut out = BTreeMap::new();
+    for (k, default) in KEYS {
+        out.insert(*k, get(k, *default));
+    }
+
+    // Controlli, perché un errore di battitura blocchi la compilazione invece di
+    // comparire solo sul display.
+    for k in ["WIFI_SSID", "WIFI_SSID2"] {
+        assert!(out[k].len() <= 32, "{path}: {k} al massimo 32 caratteri");
+    }
+    for (ssid, pw) in [("WIFI_SSID", "WIFI_PASSWORD"), ("WIFI_SSID2", "WIFI_PASSWORD2")] {
+        let p = &out[pw];
+        assert!(p.is_empty() || (8..=63).contains(&p.len()), "{path}: {pw} da 8 a 63 caratteri (vuota = rete aperta)");
+        assert!(p.is_empty() || !out[ssid].is_empty(), "{path}: {pw} impostata ma {ssid} vuoto");
+    }
+    for i in 1..=6 {
+        let k = format!("STOP{i}");
+        if let Err(e) = check_stop(&out[k.as_str()]) {
+            panic!("{path}: {k}: {e}");
+        }
+    }
+    let refresh: u32 = out["REFRESH_SECS"].parse().unwrap_or(0);
+    assert!((20..=600).contains(&refresh), "{path}: REFRESH_SECS da 20 a 600");
+    let rows: u32 = out["MAX_DEPARTURES"].parse().unwrap_or(0);
+    assert!((1..=8).contains(&rows), "{path}: MAX_DEPARTURES da 1 a 8");
+
+    for (k, v) in out {
+        println!("cargo:rustc-env=CFG_{k}={v}");
+    }
+}
+
+/// `numero | linee | nome`; vuoto = palina non usata.
+fn check_stop(s: &str) -> Result<(), String> {
+    if s.trim().is_empty() {
+        return Ok(());
+    }
+    let mut parts = s.split('|').map(str::trim);
+    let code = parts.next().unwrap_or("");
+    if !(1..=6).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("numero palina \"{code}\" non valido (solo cifre)"));
+    }
+    for line in parts.next().unwrap_or("").split([',', ';', ' ']).map(str::trim).filter(|l| !l.is_empty()) {
+        if line.len() > 8 || !line.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/') {
+            return Err(format!("linea \"{line}\" non valida"));
+        }
+    }
+    let name = parts.next().unwrap_or("");
+    if name.chars().count() > 30 {
+        return Err("nome troppo lungo (massimo 30 caratteri)".into());
+    }
+    if parts.next().is_some() {
+        return Err("troppi campi: atteso numero | linee | nome".into());
+    }
+    Ok(())
 }
