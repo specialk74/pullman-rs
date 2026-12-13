@@ -17,7 +17,7 @@ use embedded_hal_bus::spi::ExclusiveDevice;
 use esp_hal::{Blocking, delay::Delay, gpio::Output, spi::master::Spi};
 use mipidsi::{NoResetPin, interface::SpiInterface, models::ST7789};
 
-use super::{BoardPage, Renderer, fit, minutes_label, wrap};
+use super::{BoardPage, Renderer, fit, is_soon, minutes_label, wrap};
 use crate::{gtt::pretty_headsign, timeutil};
 
 pub type Lcd = mipidsi::Display<
@@ -82,7 +82,33 @@ impl LcdRenderer {
     }
 }
 
+impl LcdRenderer {
+    /// Minuti mancanti (verde = tempo reale, bianco = orario programmato); i passaggi
+    /// imminenti lampeggiano.
+    fn minutes(&mut self, p: &BoardPage<'_>, d: &crate::gtt::Departure, y: i32) {
+        let Some(now) = p.now else { return };
+        if p.blink_off && is_soon(d.unix, now) {
+            return;
+        }
+        let color = if d.realtime { realtime_fg() } else { Rgb565::WHITE };
+        self.text(&minutes_label(d.unix, now), WIDTH - 6, y + 1, &FONT_10X20, color, Alignment::Right);
+    }
+}
+
 impl Renderer for LcdRenderer {
+    /// Solo la colonna dei minuti dei passaggi imminenti, per non far sfarfallare il resto.
+    fn blink(&mut self, p: &BoardPage<'_>) {
+        let Some(now) = p.now else { return };
+        let max_rows = ((FOOTER_Y - ROW_Y0) / ROW_H) as usize;
+        for (i, d) in p.board.departures.iter().take(max_rows).enumerate() {
+            if is_soon(d.unix, now) {
+                let y = ROW_Y0 + i as i32 * ROW_H;
+                self.fill(WIDTH - 60, y, 60, ROW_H - 1, Rgb565::BLACK);
+                self.minutes(p, d, y);
+            }
+        }
+    }
+
     fn off(&mut self) {
         let _ = self.0.clear(Rgb565::BLACK);
         self.1.set_low();
@@ -140,11 +166,7 @@ impl Renderer for LcdRenderer {
             // Orario
             let (h, m) = timeutil::local_hm(d.unix);
             self.text(&format!("{h:02}:{m:02}"), 205, y + 3, &FONT_9X15, muted_fg(), Alignment::Left);
-            // Minuti mancanti (verde = tempo reale, bianco = orario programmato)
-            if let Some(now) = p.now {
-                let color = if d.realtime { realtime_fg() } else { Rgb565::WHITE };
-                self.text(&minutes_label(d.unix, now), WIDTH - 6, y + 1, &FONT_10X20, color, Alignment::Right);
-            }
+            self.minutes(p, d, y);
         }
 
         // Piè di pagina

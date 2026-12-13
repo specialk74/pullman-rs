@@ -15,7 +15,7 @@ use embedded_graphics::{
 use esp_hal::{Blocking, i2c::master::I2c};
 use ssd1306::{I2CDisplayInterface, Ssd1306, mode::BufferedGraphicsMode, prelude::*, size::DisplaySize72x40};
 
-use super::{BoardPage, Renderer, fit, minutes_label, wrap};
+use super::{BoardPage, Renderer, fit, is_soon, minutes_label, wrap};
 use crate::timeutil;
 
 pub type Oled = Ssd1306<I2CInterface<I2c<'static, Blocking>>, DisplaySize72x40, BufferedGraphicsMode<DisplaySize72x40>>;
@@ -96,7 +96,9 @@ impl Renderer for OledRenderer {
         }
         for d in board.departures.iter().take(ROWS - 1) {
             let mins = p.now.map(|now| minutes_label(d.unix, now)).unwrap_or_default();
-            let right = if mins.is_empty() {
+            let right = if p.blink_off && p.now.is_some_and(|n| is_soon(d.unix, n)) {
+                String::new() // lampeggio: fase spenta
+            } else if mins.is_empty() {
                 // oltre i 99 minuti (o ora sconosciuta): l'orario
                 let (h, m) = timeutil::local_hm(d.unix);
                 format!("{h:02}:{m:02}")

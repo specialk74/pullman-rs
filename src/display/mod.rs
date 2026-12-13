@@ -21,6 +21,10 @@ pub mod oled;
 
 /// Ogni quanto si passa alla palina successiva, se ce n'è più di una.
 const PAGE_SECS: u64 = 10;
+/// Con questi minuti (o meno) all'arrivo, i minuti mancanti lampeggiano.
+pub const BLINK_MINS: i64 = 5;
+/// Mezzo periodo del lampeggio.
+const BLINK_MS: u64 = 500;
 
 /// Cosa deve mostrare il display.
 #[derive(Clone)]
@@ -66,6 +70,8 @@ pub struct BoardPage<'a> {
     pub now: Option<i64>,
     pub updated: Option<i64>,
     pub stale: Option<&'a str>,
+    /// Fase "spenta" del lampeggio: i passaggi imminenti ([`is_soon`]) non mostrano i minuti.
+    pub blink_off: bool,
 }
 
 /// Disegno su uno schermo concreto.
@@ -74,6 +80,16 @@ pub(crate) trait Renderer {
     fn off(&mut self);
     fn message(&mut self, title: &str, lines: &[String], error: bool);
     fn board(&mut self, page: &BoardPage<'_>);
+    /// Cambio di fase del lampeggio; di base ridisegna tutto, un display lento può
+    /// ridisegnare solo i minuti dei passaggi imminenti.
+    fn blink(&mut self, page: &BoardPage<'_>) {
+        self.board(page);
+    }
+}
+
+/// Passaggio imminente: mancano [`BLINK_MINS`] minuti o meno (o è già "ora").
+pub fn is_soon(departure: i64, now: i64) -> bool {
+    (departure - now).div_euclid(60) <= BLINK_MINS
 }
 
 /// Ciclo del task del display: riceve le schermate, ruota le pagine, ridisegna solo
@@ -83,9 +99,10 @@ pub(crate) async fn run(mut r: impl Renderer) -> ! {
     let mut page = 0usize;
     let mut page_started = Instant::now();
     let mut last_key: Option<(usize, i64)> = None;
+    let mut last_blink_off = false;
 
     loop {
-        if let Either::First(new) = select(SCREEN.wait(), Timer::after(Duration::from_secs(1))).await {
+        if let Either::First(new) = select(SCREEN.wait(), Timer::after(Duration::from_millis(BLINK_MS / 2))).await {
             let keep_page = matches!((&screen, &new), (Some(Screen::Boards { boards: a, .. }), Screen::Boards { boards: b, .. }) if a.len() == b.len());
             if !keep_page {
                 page = 0;
@@ -116,18 +133,25 @@ pub(crate) async fn run(mut r: impl Renderer) -> ! {
                 }
                 let now = server_time.map(|(t, at)| t + at.elapsed().as_secs() as i64);
                 let key = (page, now.map(|n| n / 60).unwrap_or(0));
-                if last_key != Some(key)
-                    && let Some(board) = boards.get(page)
-                {
-                    r.board(&BoardPage {
+                if let Some(board) = boards.get(page) {
+                    let soon = now.is_some_and(|n| board.departures.iter().any(|d| is_soon(d.unix, n)));
+                    let blink_off = soon && (Instant::now().as_millis() / BLINK_MS) % 2 == 1;
+                    let p = BoardPage {
                         board,
                         page,
                         pages: boards.len(),
                         now,
                         updated: *updated,
                         stale: stale.as_deref(),
-                    });
+                        blink_off,
+                    };
+                    if last_key != Some(key) {
+                        r.board(&p);
+                    } else if blink_off != last_blink_off {
+                        r.blink(&p);
+                    }
                     last_key = Some(key);
+                    last_blink_off = blink_off;
                 }
             }
         }
