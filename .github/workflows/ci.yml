@@ -31,6 +31,8 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     strategy:
+      # Un chip che fallisce non interrompe l'altro: nei log resta l'errore vero.
+      fail-fast: false
       matrix:
         include:
           - chip: esp32c3
@@ -58,6 +60,10 @@ jobs:
       # La toolchain `esp` (rust-toolchain.toml) serve a entrambi i chip: la stessa del Mac.
       - name: Toolchain esp (espup)
         uses: esp-rs/xtensa-toolchain@v1.7.0
+        env:
+          # espup interroga l'API di GitHub: senza token gli IP condivisi dei runner
+          # finiscono spesso nel limite delle richieste anonime ("rate limit exceeded").
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           default: false
           version: "1.100.0.0"
