@@ -20,6 +20,7 @@ esp32s3 = [
   "esp-println/esp32s3",
   "dep:mipidsi",
   "dep:embedded-hal-bus",
+  "dep:profont",
 ]
 esp32c3 = [
   "esp-hal/esp32c3",
@@ -59,6 +60,8 @@ embedded-graphics = "0.8.2"
 mipidsi           = { version = "0.10", optional = true }
 embedded-hal-bus  = { version = "0.3.0", optional = true }
 ssd1306           = { version = "0.10.0", optional = true }
+# font più grandi di 10x20 per l'LCD (fino a 24 punti)
+profont           = { version = "0.7.0", optional = true }
 critical-section  = "1.2.0"
 static_cell       = "2.1.1"
 sha2              = { version = "0.11.3", default-features = false }

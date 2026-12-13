@@ -85,7 +85,7 @@ impl Renderer for OledRenderer {
     }
 
     fn board(&mut self, p: &BoardPage<'_>) {
-        let board = p.board;
+        let board = &p.boards[0]; // una palina per pagina
         // Riga 1: numero di palina e ora (se ci sta), oppure "!" se l'ultimo aggiornamento è fallito.
         let right = match (p.stale, p.now) {
             (Some(_), _) => String::from("!"),

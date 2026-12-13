@@ -90,14 +90,17 @@ da lì in poi gli aggiornamenti arrivano dal Pi.
 
 ## Display
 
-- **OLED (C3):** font 7x13 grassetto; riga 1 "#NNN" (numero di palina) e ora (`!` se
+- **OLED (C3):** font 7x13 grassetto; riga 1 il numero di palina e ora (`!` se
   l'ultimo aggiornamento è fallito); poi due passaggi, uno per riga: `linea  minuti` (l'orario oltre i 99
   minuti). `~` davanti ai minuti =
   orario solo programmato, senza tempo reale.
-- **LCD (S3):** una pagina per palina con linea, destinazione, orario e minuti mancanti
-  (verdi se in tempo reale).
+- **LCD (S3):** passaggi in font grande: linea, orario e minuti mancanti, verdi se in
+  tempo reale, arancioni se solo da orario programmato. Con pochi passaggi più paline
+  stanno nella stessa pagina, ognuna con una striscia col suo numero (2 paline con
+  `MAX_DEPARTURES=2`, 3 con 1); altrimenti una palina per pagina (numero in alto), fino
+  a 6 passaggi.
 
-Con più paline le pagine ruotano ogni 10 secondi.
+Se le paline non stanno tutte in una pagina, le pagine ruotano ogni 10 secondi.
 
 ## Note
 

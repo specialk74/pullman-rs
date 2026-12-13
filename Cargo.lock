@@ -2381,6 +2381,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "profont"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "016681370a9dd6e7ddb4c1a959922fd59dc45e5ebaa5ff5b13090267898ced34"
+dependencies = [
+ "embedded-graphics",
+]
+
+[[package]]
 name = "pulldown-cmark"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2413,6 +2422,7 @@ dependencies = [
  "esp-rtos",
  "mbedtls-rs",
  "mipidsi",
+ "profont",
  "serde",
  "serde_json",
  "sha2",

@@ -74,9 +74,9 @@ pub fn show_message(title: &str, lines: &[&str], error: bool) {
     });
 }
 
-/// Una pagina del tabellone da disegnare.
+/// Una pagina del tabellone da disegnare: una o più paline ([`Renderer::boards_per_page`]).
 pub struct BoardPage<'a> {
-    pub board: &'a Board,
+    pub boards: &'a [Board],
     pub page: usize,
     pub pages: usize,
     /// Ora corrente stimata (Unix UTC), se nota.
@@ -93,6 +93,10 @@ pub(crate) trait Renderer {
     fn off(&mut self);
     fn message(&mut self, title: &str, lines: &[String], error: bool);
     fn board(&mut self, page: &BoardPage<'_>);
+    /// Quante paline stanno in una pagina, visti i loro passaggi.
+    fn boards_per_page(&self, _boards: &[Board]) -> usize {
+        1
+    }
     /// Cambio di fase del lampeggio; di base ridisegna tutto, un display lento può
     /// ridisegnare solo i minuti dei passaggi imminenti.
     fn blink(&mut self, page: &BoardPage<'_>) {
@@ -157,19 +161,23 @@ pub(crate) async fn run(mut r: impl Renderer) -> ! {
                 }
             }
             Some(Screen::Boards { boards, server_time, updated, stale }) => {
-                if boards.len() > 1 && page_started.elapsed() >= Duration::from_secs(PAGE_SECS) {
-                    page = (page + 1) % boards.len();
+                let per_page = r.boards_per_page(boards).max(1);
+                let pages = boards.len().div_ceil(per_page).max(1);
+                page %= pages;
+                if pages > 1 && page_started.elapsed() >= Duration::from_secs(PAGE_SECS) {
+                    page = (page + 1) % pages;
                     page_started = Instant::now();
                 }
                 let now = server_time.map(|(t, at)| t + at.elapsed().as_secs() as i64);
                 let key = (page, now.map(|n| n / 60).unwrap_or(0));
-                if let Some(board) = boards.get(page) {
-                    let soon = now.is_some_and(|n| board.departures.iter().any(|d| is_soon(d.unix, n)));
+                let shown = boards.get(page * per_page..((page + 1) * per_page).min(boards.len())).unwrap_or(&[]);
+                if !shown.is_empty() {
+                    let soon = now.is_some_and(|n| shown.iter().flat_map(|b| &b.departures).any(|d| is_soon(d.unix, n)));
                     let blink_off = soon && (Instant::now().as_millis() / BLINK_MS) % 2 == 1;
                     let p = BoardPage {
-                        board,
+                        boards: shown,
                         page,
-                        pages: boards.len(),
+                        pages,
                         now,
                         updated: *updated,
                         stale: stale.as_deref(),
