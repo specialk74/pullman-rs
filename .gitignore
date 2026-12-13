@@ -31,3 +31,5 @@ target/
 !device.env.example
 *.pem
 
+# Certificati pubblici delle CA radice (non segreti), servono alla build
+!src/certs/*.pem
