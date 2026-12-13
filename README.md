@@ -87,6 +87,10 @@ da lì in poi gli aggiornamenti arrivano dal Pi.
 
 - `GET /version` → `pullman <versione> <slot> <chip> <stato GTT>` (es. `pullman 0.1.7 Ota1 esp32c3 ok`).
 - A mano dal Mac: `tools/ota.sh c3 <ip>` (con `DEVICE_ENV=none` per il firmware generico).
+- Versione di un firmware compilato a mano (USB o `ota.sh`): quella della release con lo
+  stesso codice più `-dev` (es. `0.1.14-dev`), o `-mod` se ci sono modifiche non ancora
+  committate. È diversa da ogni release, quindi al giro dopo il Pi rimette la release:
+  per tenere un firmware di prova, togli la scheda da `BOARDS`.
 
 ### Ripristino su un Raspberry Pi nuovo
 
@@ -170,6 +174,15 @@ release successiva.
   a 6 passaggi.
 
 Se le paline non stanno tutte in una pagina, le pagine ruotano ogni 10 secondi.
+
+## Riavvii automatici
+
+- **Watchdog hardware:** se il firmware si blocca per più di 60 secondi, la scheda si
+  riavvia da sola.
+- **Ciclo principale fermo** per più di 15 minuti: riavvio.
+- **Nessun dato da GTT per 30 minuti** con una palina in orario (Wi-Fi appeso, rete
+  persa, GTT irraggiungibile): riavvio, che riparte da Wi-Fi, DHCP e TLS. Fuori orario non
+  conta.
 
 ## Note
 

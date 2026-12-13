@@ -36,11 +36,9 @@ pub struct Stop {
     pub schedule: Schedule,
 }
 
-/// Versione del firmware: quella della release (CI) o, compilato a mano, quella di Cargo.toml.
-pub const VERSION: &str = match option_env!("PULLMAN_FW_VERSION") {
-    Some(v) => v,
-    None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
-};
+/// Versione del firmware: quella della release (CI, es. `0.1.14`) o, compilato a mano,
+/// quella della release con lo stesso codice più `-dev` / `-mod` (vedi build.rs).
+pub const VERSION: &str = env!("PULLMAN_VERSION");
 
 /// Firmware generico (`DEVICE_ENV=none`, quello delle release): nessuna configurazione
 /// compilata, si usa quella salvata nella flash.

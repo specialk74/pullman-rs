@@ -21,7 +21,8 @@ use alloc::{
 };
 
 use embassy_net::{Stack, tcp::TcpSocket};
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
+use embassy_executor::Spawner;
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex, signal::Signal};
 use embassy_time::{Duration, Timer};
 use embedded_io_async::Write;
 use esp_bootloader_esp_idf::partitions::FlashStorage;
@@ -76,9 +77,39 @@ struct Request {
 /// Esito da mostrare in cima alla pagina: (testo, è un errore).
 type Notice = Option<(String, bool)>;
 
-#[embassy_executor::task]
-pub async fn web_task(stack: Stack<'static>, mut flash: FlashStorage<'static>, mut current: Settings, base: u32) {
-    let slot = ota::start(&mut flash, stack).await;
+/// Stato condiviso dai task del server web.
+struct WebState {
+    flash: FlashStorage<'static>,
+    current: Settings,
+    /// Impronta del device.env di riferimento (vedi [`storage`]).
+    base: u32,
+    /// Slot OTA in esecuzione (es. "Ota0"), per `/version` e la pagina.
+    slot: String,
+}
+
+static STATE: Mutex<CriticalSectionRawMutex, Option<WebState>> = Mutex::new(None);
+
+/// Task del server web. Ognuno serve una connessione alla volta; con due, mentre uno chiude
+/// la sua l'altro è già in ascolto: una richiesta subito dopo l'altra (il Pi: `/version`
+/// poi `POST /ota`) non trova la porta chiusa.
+const WEB_TASKS: usize = 2;
+
+/// Avvia il server web sulla porta 80.
+pub fn start(spawner: Spawner, stack: Stack<'static>, flash: FlashStorage<'static>, current: Settings, base: u32) {
+    *STATE.try_lock().expect("server web già avviato") = Some(WebState { flash, current, base, slot: "?".into() });
+    for id in 0..WEB_TASKS {
+        spawner.spawn(web_task(stack, id).unwrap());
+    }
+}
+
+#[embassy_executor::task(pool_size = WEB_TASKS)]
+async fn web_task(stack: Stack<'static>, id: usize) {
+    if id == 0 {
+        // Slot in esecuzione; un firmware appena installato si dichiara valido una volta in rete.
+        let mut guard = STATE.lock().await;
+        let st = guard.as_mut().expect("stato del server web");
+        st.slot = ota::start(&mut st.flash, stack).await;
+    }
     let mut rx = [0u8; 2048];
     let mut tx = [0u8; 2048];
     loop {
@@ -90,70 +121,10 @@ pub async fn web_task(stack: Stack<'static>, mut flash: FlashStorage<'static>, m
         let mut reboot = false;
         if let Some(req) = read_request(&mut socket).await {
             println!("Web: {} {}", req.method, req.path);
-            let path = req.path.split('?').next().unwrap_or("");
-            let _ = match (req.method.as_str(), path) {
-                ("GET", "/") => send_page(&mut socket, &current, None, &slot).await,
-                ("GET", "/version") => {
-                    let v = format!("pullman {} {slot} {} {}\n", config::VERSION, ota::CHIP.0, gtt_status());
-                    respond(&mut socket, "200 OK", "text/plain; charset=utf-8", "", v.as_bytes()).await
-                }
-                ("POST", "/ota") => {
-                    let result = match req.content_length {
-                        None => Err(("411 Length Required", String::from("manca Content-Length"))),
-                        Some(total) => ota::receive(&mut socket, &mut flash, total, &req.body).await,
-                    };
-                    reboot = result.is_ok();
-                    reply_text(&mut socket, result).await
-                }
-                ("POST", "/rollback") => {
-                    let result = ota::rollback(&mut flash);
-                    reboot = result.is_ok();
-                    reply_text(&mut socket, result).await
-                }
-                ("GET", "/config.env") => {
-                    let body = format!(
-                        "# Configurazione Pullman GTT (senza reti Wi-Fi e password)\n{}",
-                        settings::to_text(&current, false)
-                    );
-                    respond(
-                        &mut socket,
-                        "200 OK",
-                        "text/plain; charset=utf-8",
-                        "Content-Disposition: attachment; filename=\"pullman-config.env\"\r\n",
-                        body.as_bytes(),
-                    )
-                    .await
-                }
-                ("POST", "/save") => {
-                    let form = parse_form(&req.body);
-                    let candidate = from_form(&current, &form);
-                    let (notice, shown, r) = apply(&mut flash, base, &mut current, candidate, None);
-                    reboot = r;
-                    send_page(&mut socket, &shown, notice, &slot).await
-                }
-                ("POST", "/upload") => {
-                    let form = parse_form(&req.body);
-                    let text = form.iter().find(|(k, _)| k == "file").map(|(_, v)| v.as_str()).unwrap_or("");
-                    match settings::parse(text) {
-                        Err(e) => send_page(&mut socket, &current, Some((format!("File non valido: {e}"), true)), &slot).await,
-                        Ok(parsed) if parsed.is_empty() => {
-                            send_page(&mut socket, &current, Some(("Il file non contiene impostazioni.".into(), true)), &slot).await
-                        }
-                        Ok(parsed) => {
-                            let mut candidate = current.clone();
-                            let (updated, ignored) = settings::merge_backup(&mut candidate, parsed);
-                            let mut note = format!("Dal file: {} valori ({}).", updated.len(), updated.join(", "));
-                            if !ignored.is_empty() {
-                                note.push_str(" Reti Wi-Fi e password nel file ignorate.");
-                            }
-                            let (notice, shown, r) = apply(&mut flash, base, &mut current, candidate, Some(note));
-                            reboot = r;
-                            send_page(&mut socket, &shown, notice, &slot).await
-                        }
-                    }
-                }
-                _ => respond(&mut socket, "404 Not Found", "text/plain", "", b"Pagina non trovata").await,
-            };
+            // Una richiesta alla volta su flash e configurazione (un OTA fa aspettare l'altra).
+            let mut guard = STATE.lock().await;
+            let st = guard.as_mut().expect("stato del server web");
+            reboot = handle(&mut socket, req, st).await;
         }
         let _ = socket.flush().await;
         socket.close();
@@ -165,6 +136,76 @@ pub async fn web_task(stack: Stack<'static>, mut flash: FlashStorage<'static>, m
             esp_hal::system::software_reset();
         }
     }
+}
+
+/// Risponde a una richiesta; `true` se poi la scheda deve riavviarsi.
+async fn handle(socket: &mut TcpSocket<'_>, req: Request, st: &mut WebState) -> bool {
+    let mut reboot = false;
+    let path = req.path.split('?').next().unwrap_or("");
+    let _ = match (req.method.as_str(), path) {
+        ("GET", "/") => send_page(socket, &st.current, None, &st.slot).await,
+        ("GET", "/version") => {
+            let v = format!("pullman {} {} {} {}\n", config::VERSION, st.slot, ota::CHIP.0, gtt_status());
+            respond(socket, "200 OK", "text/plain; charset=utf-8", "", v.as_bytes()).await
+        }
+        ("POST", "/ota") => {
+            let result = match req.content_length {
+                None => Err(("411 Length Required", String::from("manca Content-Length"))),
+                Some(total) => ota::receive(socket, &mut st.flash, total, &req.body).await,
+            };
+            reboot = result.is_ok();
+            reply_text(socket, result).await
+        }
+        ("POST", "/rollback") => {
+            let result = ota::rollback(&mut st.flash);
+            reboot = result.is_ok();
+            reply_text(socket, result).await
+        }
+        ("GET", "/config.env") => {
+            let body = format!(
+                "# Configurazione Pullman GTT (senza reti Wi-Fi e password)\n{}",
+                settings::to_text(&st.current, false)
+            );
+            respond(
+                socket,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                "Content-Disposition: attachment; filename=\"pullman-config.env\"\r\n",
+                body.as_bytes(),
+            )
+            .await
+        }
+        ("POST", "/save") => {
+            let form = parse_form(&req.body);
+            let candidate = from_form(&st.current, &form);
+            let (notice, shown, r) = apply(&mut st.flash, st.base, &mut st.current, candidate, None);
+            reboot = r;
+            send_page(socket, &shown, notice, &st.slot).await
+        }
+        ("POST", "/upload") => {
+            let form = parse_form(&req.body);
+            let text = form.iter().find(|(k, _)| k == "file").map(|(_, v)| v.as_str()).unwrap_or("");
+            match settings::parse(text) {
+                Err(e) => send_page(socket, &st.current, Some((format!("File non valido: {e}"), true)), &st.slot).await,
+                Ok(parsed) if parsed.is_empty() => {
+                    send_page(socket, &st.current, Some(("Il file non contiene impostazioni.".into(), true)), &st.slot).await
+                }
+                Ok(parsed) => {
+                    let mut candidate = st.current.clone();
+                    let (updated, ignored) = settings::merge_backup(&mut candidate, parsed);
+                    let mut note = format!("Dal file: {} valori ({}).", updated.len(), updated.join(", "));
+                    if !ignored.is_empty() {
+                        note.push_str(" Reti Wi-Fi e password nel file ignorate.");
+                    }
+                    let (notice, shown, r) = apply(&mut st.flash, st.base, &mut st.current, candidate, Some(note));
+                    reboot = r;
+                    send_page(socket, &shown, notice, &st.slot).await
+                }
+            }
+        }
+        _ => respond(socket, "404 Not Found", "text/plain", "", b"Pagina non trovata").await,
+    };
+    reboot
 }
 
 /// Controlla `candidate`; se valida e diversa dalla attuale la salva e la applica.

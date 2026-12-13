@@ -26,3 +26,4 @@ pub mod sntp;
 pub mod storage;
 pub mod web;
 pub mod timeutil;
+pub mod watchdog;

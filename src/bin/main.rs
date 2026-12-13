@@ -45,6 +45,7 @@ use pullman_rs::{
     sntp,
     storage,
     timeutil,
+    watchdog,
     web,
 };
 use static_cell::StaticCell;
@@ -60,6 +61,10 @@ compile_error!("scegli il chip: cargo s3 (ESP32-S3) oppure cargo c3 (ESP32-C3)")
 const HEAP_SIZE: usize = 128 * 1024;
 #[cfg(feature = "esp32c3")]
 const HEAP_SIZE: usize = 96 * 1024;
+
+/// Con una palina in orario e nessun dato da GTT per questo tempo (Wi-Fi appeso, rete
+/// persa...), la scheda si riavvia: riparte da capo con Wi-Fi, DHCP e TLS.
+const NO_DATA_REBOOT: Duration = Duration::from_secs(30 * 60);
 
 macro_rules! mk_static {
     ($t:ty, $val:expr) => {{
@@ -77,6 +82,8 @@ async fn main(spawner: Spawner) -> ! {
 
     let timg0 = TimerGroup::new(p.TIMG0);
     esp_rtos::start(timg0.timer0);
+    // Riavvio automatico se il firmware si blocca (vedi watchdog.rs)
+    spawner.spawn(watchdog::watchdog_task(TimerGroup::new(p.TIMG1).wdt).unwrap());
 
     // --- Display ---
     #[cfg(feature = "esp32s3")]
@@ -170,7 +177,8 @@ async fn main(spawner: Spawner) -> ! {
             println!("Nessuna configurazione nella flash: flasha via USB un firmware con device.env");
             display::show_message("Senza config.", &["Flasha via USB", "con device.env"], true);
             loop {
-                Timer::after(Duration::from_secs(3600)).await;
+                watchdog::alive(); // si aspetta il flash via USB: niente riavvii
+                Timer::after(Duration::from_secs(60)).await;
             }
         }
         // device.env nuovo o diverso: vale lui, e si salva, così lo ritrova anche un
@@ -205,12 +213,12 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         Interface::station(),
         embassy_net::Config::dhcpv4(Default::default()),
-        mk_static!(StackResources<6>, StackResources::new()),
+        mk_static!(StackResources<8>, StackResources::new()),
         seed,
     );
     spawner.spawn(wifi_task(controller, cfg.networks.clone()).unwrap());
     spawner.spawn(net_task(runner).unwrap());
-    spawner.spawn(web::web_task(stack, flash, current, base).unwrap());
+    web::start(spawner, stack, flash, current, base);
 
     // --- Tasto BOOT: mostra l'indirizzo IP (per aprire la pagina web) ---
     {
@@ -234,8 +242,16 @@ async fn main(spawner: Spawner) -> ! {
     let mut prev_active: Option<Vec<usize>> = None;
     // Configurazione nuova dalla pagina web, da applicare al prossimo giro.
     let mut new_cfg: Option<Config> = None;
+    // Ultima risposta GTT riuscita (o ultimo giro fuori orario, quando non se ne chiedono).
+    let mut last_ok = Instant::now();
 
     loop {
+        watchdog::alive();
+        if last_ok.elapsed() > NO_DATA_REBOOT {
+            println!("Nessun dato da GTT da {} minuti: riavvio", last_ok.elapsed().as_secs() / 60);
+            Timer::after(Duration::from_millis(200)).await;
+            esp_hal::system::software_reset();
+        }
         if let Some(c) = new_cfg.take() {
             println!("Nuova configurazione dalla pagina web: paline {:?}", c.stops);
             cfg = c;
@@ -307,6 +323,7 @@ async fn main(spawner: Spawner) -> ! {
         if active.is_empty() {
             // Fuori orario: nessuna richiesta, display spento; si ricontrolla ogni 30 s.
             web::set_gtt_status(web::GttStatus::OffHours);
+            last_ok = Instant::now();
             new_cfg = pause(Duration::from_secs(30)).await;
             continue;
         }
@@ -325,6 +342,7 @@ async fn main(spawner: Spawner) -> ! {
                 match gtt::parse_response(&stops, cfg.max_departures, &resp.body) {
                     Ok(boards) => {
                         web::set_gtt_status(web::GttStatus::Ok);
+                        last_ok = Instant::now();
                         log_boards(&boards, clock.map(|(t, _)| t));
                         let updated = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
                         show_boards(&boards, clock, updated, None);

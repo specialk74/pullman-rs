@@ -6,7 +6,8 @@
 //! `DEVICE_ENV=none` compila un firmware generico, senza configurazione né password: è quello
 //! della CI, pubblicato nelle release GitHub e installato dal Raspberry Pi via OTA. Usa la
 //! configurazione già salvata nella flash della scheda (src/storage.rs).
-//! `PULLMAN_FW_VERSION` (dalla CI) è la versione scritta nel firmware.
+//! `PULLMAN_FW_VERSION` (dalla CI) è la versione scritta nel firmware; senza (flash via USB)
+//! la si calcola da git come la CI, con un suffisso: vedi [`firmware_version`].
 
 extern crate alloc;
 
@@ -21,6 +22,7 @@ mod settings;
 fn main() {
     linker_be_nice();
     device_config();
+    firmware_version();
     if std::env::var("TARGET").unwrap_or_default().starts_with("xtensa") {
         check_xtensa_linker_available();
     }
@@ -160,10 +162,50 @@ fn linker_be_nice() {
     );
 }
 
+/// File che fanno parte del firmware: come in .github/workflows/ci.yml, che ne prende
+/// l'ultimo commit per la versione delle release.
+const FIRMWARE_PATHS: &[&str] = &["src", "Cargo.toml", "Cargo.lock", "build.rs", ".cargo", "partitions.csv", "rust-toolchain.toml"];
+
+/// `PULLMAN_VERSION`, la versione scritta nel firmware:
+/// - dalla CI (`PULLMAN_FW_VERSION`): quella della release, es. `0.1.14`;
+/// - compilato a mano: la versione della release con lo stesso codice più `-dev`
+///   (es. `0.1.14-dev`), oppure `-mod` se ci sono modifiche non ancora committate;
+/// - senza git: quella di Cargo.toml con `-dev`.
+fn firmware_version() {
+    println!("cargo:rerun-if-env-changed=PULLMAN_FW_VERSION");
+    if let Some(v) = std::env::var("PULLMAN_FW_VERSION").ok().filter(|v| !v.is_empty()) {
+        println!("cargo:rustc-env=PULLMAN_VERSION={v}");
+        return;
+    }
+    // Si ricalcola a ogni commit e a ogni modifica del firmware.
+    for path in FIRMWARE_PATHS.iter().chain(&[".git/HEAD", ".git/refs", ".git/packed-refs", "tools/version.sh"]) {
+        if std::path::Path::new(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let version = git_version().unwrap_or_else(|| format!("{}-dev", env!("CARGO_PKG_VERSION")));
+    println!("cargo:rustc-env=PULLMAN_VERSION={version}");
+}
+
+fn git_version() -> Option<String> {
+    let run = |cmd: &str, args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new(cmd).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let mut log = vec!["log", "-1", "--format=%H", "--"];
+    log.extend(FIRMWARE_PATHS);
+    let commit = run("git", &log)?;
+    let base = run("bash", &["tools/version.sh", &commit])?;
+    // --no-optional-locks: git status non riscrive l'indice (rifarebbe girare build.rs)
+    let mut status = vec!["--no-optional-locks", "status", "--porcelain", "--untracked-files=no", "--"];
+    status.extend(FIRMWARE_PATHS);
+    let modified = !run("git", &status)?.is_empty();
+    Some(format!("{base}-{}", if modified { "mod" } else { "dev" }))
+}
+
 fn device_config() {
     let path = std::env::var("DEVICE_ENV").unwrap_or_else(|_| "device.env".into());
     println!("cargo:rerun-if-env-changed=DEVICE_ENV");
-    println!("cargo:rerun-if-env-changed=PULLMAN_FW_VERSION");
     if path == "none" {
         println!("cargo:rustc-env=CFG_GENERIC=1");
         for (k, default) in settings::KEYS {
