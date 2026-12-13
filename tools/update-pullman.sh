@@ -110,9 +110,11 @@ for ip in $BOARDS; do
     was_ok=0
     [[ $status == ok ]] && was_ok=1
     log "$ip ($chip): $old → $FW"
+    rm -f "$STATE_DIR/risposta"
     code=$(curl -sS -m 300 -o "$STATE_DIR/risposta" -w '%{http_code}' --data-binary @"$image" \
         -H 'Content-Type: application/octet-stream' "http://$ip/ota" 2>&1) || true
-    reply="HTTP $code $(tr -d '\n' < "$STATE_DIR/risposta" 2>/dev/null)"
+    # Se la connessione cade curl non crea il file: non deve fermare lo script (set -e)
+    reply="HTTP $code $(tr -d '\n' < "$STATE_DIR/risposta" 2>/dev/null || true)"
     if [[ $code != 200 ]]; then
         log "  invio non riuscito: $reply"
         echo "$FW" > "$failed"

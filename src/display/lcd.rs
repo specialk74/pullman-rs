@@ -6,7 +6,7 @@ use embedded_graphics::{
     mono_font::{
         MonoFont,
         MonoTextStyle,
-        iso_8859_1::{FONT_6X10, FONT_9X15, FONT_9X15_BOLD, FONT_10X20},
+        iso_8859_1::{FONT_7X13, FONT_9X18, FONT_9X18_BOLD, FONT_10X20},
     },
     pixelcolor::{Rgb565, Rgb888},
     prelude::*,
@@ -31,7 +31,7 @@ const HEIGHT: i32 = 240;
 const HEADER_H: i32 = 30;
 const ROW_Y0: i32 = 34;
 const ROW_H: i32 = 24;
-const FOOTER_Y: i32 = 228;
+const FOOTER_Y: i32 = 226;
 
 #[embassy_executor::task]
 pub async fn display_task(lcd: Lcd, backlight: Output<'static>) {
@@ -160,12 +160,12 @@ impl Renderer for LcdRenderer {
             let y = ROW_Y0 + i as i32 * ROW_H;
             // Numero di linea su fondo colorato
             self.fill(4, y, 46, ROW_H - 3, line_bg());
-            self.text(&fit(&d.line, 5), 27, y + 3, &FONT_9X15_BOLD, Rgb565::BLACK, Alignment::Center);
+            self.text(&fit(&d.line, 5), 27, y + 2, &FONT_9X18_BOLD, Rgb565::BLACK, Alignment::Center);
             // Destinazione
-            self.text(&fit(&pretty_headsign(&d.headsign), 16), 56, y + 3, &FONT_9X15, Rgb565::WHITE, Alignment::Left);
+            self.text(&fit(&pretty_headsign(&d.headsign), 16), 56, y + 2, &FONT_9X18, Rgb565::WHITE, Alignment::Left);
             // Orario
             let (h, m) = timeutil::local_hm(d.unix);
-            self.text(&format!("{h:02}:{m:02}"), 205, y + 3, &FONT_9X15, muted_fg(), Alignment::Left);
+            self.text(&format!("{h:02}:{m:02}"), 205, y + 2, &FONT_9X18, muted_fg(), Alignment::Left);
             self.minutes(p, d, y);
         }
 
@@ -173,15 +173,15 @@ impl Renderer for LcdRenderer {
         self.fill(0, FOOTER_Y, WIDTH, HEIGHT - FOOTER_Y, Rgb565::BLACK);
         let footer_y = FOOTER_Y + 1;
         match p.stale {
-            Some(err) => self.text(&fit(&format!("Errore: {err}"), 36), 6, footer_y, &FONT_6X10, error_fg(), Alignment::Left),
-            None => self.text("verde = tempo reale", 6, footer_y, &FONT_6X10, realtime_fg(), Alignment::Left),
+            Some(err) => self.text(&fit(&format!("Errore: {err}"), 26), 6, footer_y, &FONT_7X13, error_fg(), Alignment::Left),
+            None => self.text("verde = tempo reale", 6, footer_y, &FONT_7X13, realtime_fg(), Alignment::Left),
         }
         if p.pages > 1 {
-            self.text(&format!("{}/{}", p.page + 1, p.pages), WIDTH / 2 + 40, footer_y, &FONT_6X10, muted_fg(), Alignment::Center);
+            self.text(&format!("{}/{}", p.page + 1, p.pages), WIDTH / 2 + 50, footer_y, &FONT_7X13, muted_fg(), Alignment::Center);
         }
         if let Some(u) = p.updated {
             let (h, m) = timeutil::local_hm(u);
-            self.text(&format!("agg. {h:02}:{m:02}"), WIDTH - 6, footer_y, &FONT_6X10, muted_fg(), Alignment::Right);
+            self.text(&format!("agg. {h:02}:{m:02}"), WIDTH - 6, footer_y, &FONT_7X13, muted_fg(), Alignment::Right);
         }
     }
 }
