@@ -361,18 +361,20 @@ async fn pause(d: Duration) -> Option<Config> {
     }
 }
 
-/// Tasto BOOT: mostra per 10 secondi l'indirizzo IP della scheda (e della pagina web).
+/// Tasto BOOT: mostra per 10 secondi l'indirizzo IP della scheda (e della pagina web) e la
+/// versione del firmware.
 #[embassy_executor::task]
 async fn button_task(button: esp_hal::gpio::Input<'static>, stack: embassy_net::Stack<'static>) {
     loop {
         if button.is_low() {
+            let fw = format!("FW {}", config::VERSION);
             match stack.config_v4() {
                 Some(c) => {
                     let ip = format!("{}", c.address.address());
                     println!("Indirizzo IP: {ip} (pagina web http://{ip})");
-                    display::show_overlay("Indirizzo IP", &[&ip], Duration::from_secs(10));
+                    display::show_overlay("Indirizzo IP", &[&ip, &fw], Duration::from_secs(10));
                 }
-                None => display::show_overlay("Indirizzo IP", &["Wi-Fi non", "connesso"], Duration::from_secs(10)),
+                None => display::show_overlay("Indirizzo IP", &["Wi-Fi non", "connesso", &fw], Duration::from_secs(10)),
             }
             while button.is_low() {
                 Timer::after(Duration::from_millis(50)).await;
