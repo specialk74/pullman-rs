@@ -6,7 +6,7 @@ use embedded_graphics::{
     mono_font::{
         MonoFont,
         MonoTextStyle,
-        iso_8859_1::{FONT_7X13, FONT_9X18, FONT_9X18_BOLD, FONT_10X20},
+        iso_8859_1::{FONT_7X13, FONT_10X20},
     },
     pixelcolor::{Rgb565, Rgb888},
     prelude::*,
@@ -18,7 +18,7 @@ use esp_hal::{Blocking, delay::Delay, gpio::Output, spi::master::Spi};
 use mipidsi::{NoResetPin, interface::SpiInterface, models::ST7789};
 
 use super::{BoardPage, Renderer, fit, is_soon, minutes_label, wrap};
-use crate::{gtt::pretty_headsign, timeutil};
+use crate::timeutil;
 
 pub type Lcd = mipidsi::Display<
     SpiInterface<'static, ExclusiveDevice<Spi<'static, Blocking>, Output<'static>, Delay>, Output<'static>>,
@@ -91,7 +91,7 @@ impl LcdRenderer {
             return;
         }
         let color = if d.realtime { realtime_fg() } else { Rgb565::WHITE };
-        self.text(&minutes_label(d.unix, now), WIDTH - 6, y + 1, &FONT_10X20, color, Alignment::Right);
+        self.text(&minutes_label(d.unix, now), WIDTH - 6, y + 2, &FONT_10X20, color, Alignment::Right);
     }
 }
 
@@ -158,14 +158,12 @@ impl Renderer for LcdRenderer {
 
         for (i, d) in board.departures.iter().take(max_rows).enumerate() {
             let y = ROW_Y0 + i as i32 * ROW_H;
-            // Numero di linea su fondo colorato
-            self.fill(4, y, 46, ROW_H - 3, line_bg());
-            self.text(&fit(&d.line, 5), 27, y + 2, &FONT_9X18_BOLD, Rgb565::BLACK, Alignment::Center);
-            // Destinazione
-            self.text(&fit(&pretty_headsign(&d.headsign), 16), 56, y + 2, &FONT_9X18, Rgb565::WHITE, Alignment::Left);
+            // Numero di linea su fondo colorato (senza destinazione: solo linea, orario, minuti)
+            self.fill(4, y, 66, ROW_H - 2, line_bg());
+            self.text(&fit(&d.line, 6), 37, y + 2, &FONT_10X20, Rgb565::BLACK, Alignment::Center);
             // Orario
             let (h, m) = timeutil::local_hm(d.unix);
-            self.text(&format!("{h:02}:{m:02}"), 205, y + 2, &FONT_9X18, muted_fg(), Alignment::Left);
+            self.text(&format!("{h:02}:{m:02}"), 150, y + 2, &FONT_10X20, muted_fg(), Alignment::Center);
             self.minutes(p, d, y);
         }
 

@@ -107,8 +107,16 @@ pub async fn receive(
                 return Err(("422 Unprocessable Content", format!("immagine per un altro chip (id {chip}), questo è {}", CHIP.0)));
             }
         }
+        // La flash si programma solo portando bit da 1 a 0: lo slot contiene il firmware
+        // di prima, quindi ogni settore va cancellato (tutto 0xFF) prima di scriverlo.
         region
-            .write(written as u32, &buf[..fill])
+            .erase(written as u32, (written + SECTOR) as u32)
+            .map_err(|e| ("500 Internal Server Error", format!("cancellazione: {e:?}")))?;
+        // scritture a multipli di 4 byte: l'ultimo pezzo si completa con 0xFF (= cancellato)
+        let len = fill.next_multiple_of(4);
+        buf[fill..len].fill(0xFF);
+        region
+            .write(written as u32, &buf[..len])
             .map_err(|e| ("500 Internal Server Error", format!("scrittura: {e:?}")))?;
         written += fill;
         fill = 0;

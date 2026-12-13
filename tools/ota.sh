@@ -31,7 +31,7 @@ fi
 
 echo "prima:  $(curl -fsS -m 10 "http://$ip/version")"
 echo "invio $(wc -c < "$image" | tr -d ' ') byte a $ip..."
-curl -fsS -m 300 --data-binary @"$image" -H 'Content-Type: application/octet-stream' "http://$ip/ota"
+curl -fsS -m 300 --retry 5 --retry-connrefused --retry-delay 1 --data-binary @"$image" -H 'Content-Type: application/octet-stream' "http://$ip/ota"
 for _ in $(seq 1 30); do
     sleep 2
     if v=$(curl -fsS -m 5 "http://$ip/version" 2>/dev/null); then echo "dopo:   $v"; exit 0; fi

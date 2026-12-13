@@ -111,10 +111,14 @@ for ip in $BOARDS; do
     [[ $status == ok ]] && was_ok=1
     log "$ip ($chip): $old → $FW"
     rm -f "$STATE_DIR/risposta"
-    code=$(curl -sS -m 300 -o "$STATE_DIR/risposta" -w '%{http_code}' --data-binary @"$image" \
+    # La scheda serve una connessione alla volta e per un attimo, dopo /version, non
+    # accetta la successiva ("connection refused"): si riprova, non è ancora partito niente.
+    code=$(curl -sS -m 300 --retry 5 --retry-connrefused --retry-delay 1 \
+        -o "$STATE_DIR/risposta" -w '%{http_code}' --data-binary @"$image" \
         -H 'Content-Type: application/octet-stream' "http://$ip/ota" 2>&1) || true
     # Se la connessione cade curl non crea il file: non deve fermare lo script (set -e)
-    reply="HTTP $code $(tr -d '\n' < "$STATE_DIR/risposta" 2>/dev/null || true)"
+    reply="HTTP $code"
+    [[ -f $STATE_DIR/risposta ]] && reply+=" $(tr -d '\n' < "$STATE_DIR/risposta")"
     if [[ $code != 200 ]]; then
         log "  invio non riuscito: $reply"
         echo "$FW" > "$failed"
@@ -142,7 +146,7 @@ for ip in $BOARDS; do
             if (( SECONDS - start > 180 )); then
                 log "  con la $FW non riceve i passaggi da GTT (stato: ${status:-?}): torno alla $old"
                 echo "$FW" > "$failed"
-                curl -fsS -m 30 -X POST "http://$ip/rollback" || true
+                curl -fsS -m 30 --retry 5 --retry-connrefused --retry-delay 1 -X POST "http://$ip/rollback" || true
                 if wait_version "$ip" "$old" 180; then
                     telegram "⚠️ Pullman: con il firmware $FW la scheda $ip non riceveva i passaggi: è tornata alla $old"
                 else
