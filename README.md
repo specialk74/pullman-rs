@@ -88,6 +88,75 @@ da lì in poi gli aggiornamenti arrivano dal Pi.
 - `GET /version` → `pullman <versione> <slot> <chip> <stato GTT>` (es. `pullman 0.1.7 Ota1 esp32c3 ok`).
 - A mano dal Mac: `tools/ota.sh c3 <ip>` (con `DEVICE_ENV=none` per il firmware generico).
 
+### Ripristino su un Raspberry Pi nuovo
+
+Sul Pi non c'è niente da salvare: le release stanno su GitHub, la configurazione di ogni
+scheda nella sua flash. `~/pullman/firmware` e `~/pullman/.stato` si ricreano da soli.
+Servono solo gli indirizzi IP delle schede e, per gli avvisi, il bot Telegram.
+
+1. **Prima di iniziare**
+   - Gli IP delle schede: premi BOOT, il display mostra IP e versione per 10 secondi.
+     Conviene riservarli nel router (DHCP statico), altrimenti possono cambiare.
+   - Per Telegram: il token del bot e l'id della chat, gli stessi di cronotermo (sono nel
+     vecchio `config.ini`, se c'è; altrimenti un bot nuovo da @BotFather).
+
+2. **Raspberry Pi OS** con utente `pi`, in rete e con l'accesso SSH attivo. Dal Mac:
+   ```sh
+   ssh-copy-id pi@<ip-del-pi>
+   ```
+
+3. **Programmi** (di solito già presenti in Raspberry Pi OS):
+   ```sh
+   sudo apt update
+   sudo apt install -y curl python3 coreutils util-linux cron
+   ```
+   (`flock` è in `util-linux`, `sha256sum` in `coreutils`.)
+
+4. **Script e configurazione**
+   ```sh
+   mkdir -p ~/pullman && cd ~/pullman
+   curl -fsSLO https://raw.githubusercontent.com/specialk74/pullman-rs/main/tools/update-pullman.sh
+   curl -fsSL -o pullman.env https://raw.githubusercontent.com/specialk74/pullman-rs/main/tools/pullman.env.example
+   chmod +x update-pullman.sh
+   nano pullman.env
+   ```
+   In `pullman.env`:
+   ```sh
+   BOARDS="192.168.1.96 192.168.1.50"       # IP delle schede, separati da spazi
+   GITHUB_REPO=specialk74/pullman-rs
+   TELEGRAM_CONFIG=/home/pi/Spesa/config.ini  # vedi il punto 5
+   NOTIFY_SUCCESS=0                           # 1: avvisa anche quando va bene
+   ```
+
+5. **Telegram (facoltativo).** Se `/home/pi/Spesa/config.ini` (di Spesa/cronotermo) non
+   c'è, crea un file con queste due righe e metti il suo percorso in `TELEGRAM_CONFIG`:
+   ```ini
+   TELEGRAM_TOKEN=123456789:ABC...
+   TELEGRAM_CHAT_ID=123456789
+   ```
+   Senza `TELEGRAM_CONFIG` gli aggiornamenti funzionano lo stesso, solo senza avvisi.
+
+6. **Prova a mano**
+   ```sh
+   ~/pullman/update-pullman.sh
+   ```
+   Deve scrivere `scaricata la release X.Y.Z` e, per ogni scheda, `ha già X.Y.Z` oppure
+   `... aggiornata a X.Y.Z`. Se una scheda `non risponde`, controlla l'IP (tasto BOOT) e
+   che il Pi la raggiunga: `curl http://<ip-scheda>/version`.
+
+7. **Cron**, ogni 5 minuti:
+   ```sh
+   ( crontab -l 2>/dev/null; echo '*/5 * * * * $HOME/pullman/update-pullman.sh --auto >> $HOME/pullman/update.log 2>&1' ) | crontab -
+   crontab -l
+   ```
+
+8. **Controllo**: dopo la prossima release, `tail ~/pullman/update.log`. Con `--auto` il log
+   resta vuoto finché non c'è niente da fare.
+
+Se un aggiornamento fallisce, quella versione non viene più ritentata su quella scheda
+(file `~/pullman/.stato/<ip>.fallita`): per riprovare, cancella il file o aspetta la
+release successiva.
+
 ## Display
 
 - **OLED (C3):** font 7x13 grassetto; riga 1 il numero di palina e ora (`!` se

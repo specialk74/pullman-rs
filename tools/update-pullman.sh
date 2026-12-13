@@ -110,15 +110,18 @@ for ip in $BOARDS; do
     was_ok=0
     [[ $status == ok ]] && was_ok=1
     log "$ip ($chip): $old → $FW"
-    rm -f "$STATE_DIR/risposta"
+    rm -f "$STATE_DIR/risposta" "$STATE_DIR/errore"
     # La scheda serve una connessione alla volta e per un attimo, dopo /version, non
     # accetta la successiva ("connection refused"): si riprova, non è ancora partito niente.
+    # I messaggi di curl (anche dei tentativi rifiutati) vanno a parte: in $code solo il
+    # codice HTTP finale.
     code=$(curl -sS -m 300 --retry 5 --retry-connrefused --retry-delay 1 \
         -o "$STATE_DIR/risposta" -w '%{http_code}' --data-binary @"$image" \
-        -H 'Content-Type: application/octet-stream' "http://$ip/ota" 2>&1) || true
+        -H 'Content-Type: application/octet-stream' "http://$ip/ota" 2>"$STATE_DIR/errore") || true
     # Se la connessione cade curl non crea il file: non deve fermare lo script (set -e)
     reply="HTTP $code"
     [[ -f $STATE_DIR/risposta ]] && reply+=" $(tr -d '\n' < "$STATE_DIR/risposta")"
+    [[ $code != 200 && -s $STATE_DIR/errore ]] && reply+=" ($(tail -1 "$STATE_DIR/errore"))"
     if [[ $code != 200 ]]; then
         log "  invio non riuscito: $reply"
         echo "$FW" > "$failed"
