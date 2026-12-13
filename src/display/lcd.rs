@@ -236,7 +236,7 @@ impl Renderer for LcdRenderer {
             Some(err) => self.text(&fit(&format!("Errore: {err}"), 26), 6, footer_y, &FONT_7X13, error_fg(), Alignment::Left),
             None => {
                 self.text("tempo reale", 6, footer_y, &FONT_7X13, realtime_fg(), Alignment::Left);
-                self.text("orario", 6 + 12 * 7, footer_y, &FONT_7X13, scheduled_fg(), Alignment::Left);
+                self.text("programmato", 6 + 12 * 7, footer_y, &FONT_7X13, scheduled_fg(), Alignment::Left);
             }
         }
         if p.pages > 1 {
