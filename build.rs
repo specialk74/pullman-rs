@@ -5,6 +5,11 @@
 
 use std::collections::BTreeMap;
 
+// Lo stesso parser delle fasce orarie usato dal firmware.
+#[allow(dead_code)]
+#[path = "src/schedule.rs"]
+mod schedule;
+
 /// Chiavi di `device.env`; quelle con valore di default sono facoltative.
 const KEYS: &[(&str, Option<&str>)] = &[
     ("WIFI_SSID", None),
@@ -223,7 +228,7 @@ fn device_config() {
     }
 }
 
-/// `numero | linee | nome`; vuoto = palina non usata.
+/// `numero | linee | fasce orarie`; vuoto = palina non usata.
 fn check_stop(s: &str) -> Result<(), String> {
     if s.trim().is_empty() {
         return Ok(());
@@ -238,12 +243,12 @@ fn check_stop(s: &str) -> Result<(), String> {
             return Err(format!("linea \"{line}\" non valida"));
         }
     }
-    let name = parts.next().unwrap_or("");
-    if name.chars().count() > 30 {
-        return Err("nome troppo lungo (massimo 30 caratteri)".into());
+    let hours = parts.next().unwrap_or("");
+    if let Err(e) = schedule::Schedule::parse(hours) {
+        return Err(format!("fasce orarie \"{hours}\": {e} (esempio: Lun-Sab 07:30-09:00)"));
     }
     if parts.next().is_some() {
-        return Err("troppi campi: atteso numero | linee | nome".into());
+        return Err("troppi campi: atteso numero | linee | orari".into());
     }
     Ok(())
 }

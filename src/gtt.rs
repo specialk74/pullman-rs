@@ -11,7 +11,7 @@ use core::fmt::Write;
 
 use serde::Deserialize;
 
-use crate::config::Config;
+use crate::config::Stop;
 
 #[derive(Clone, Debug)]
 pub struct Departure {
@@ -31,13 +31,14 @@ pub struct Board {
     pub unknown: bool,
 }
 
-/// Corpo JSON della richiesta GraphQL; i numeri di palina sono già validati (solo cifre).
-pub fn build_request(cfg: &Config) -> String {
+/// Corpo JSON della richiesta GraphQL per le paline indicate; i numeri di palina sono già
+/// validati (solo cifre).
+pub fn build_request(stops: &[&Stop], max_departures: u8) -> String {
     let mut q = String::from("{");
-    for (i, stop) in cfg.stops.iter().enumerate() {
+    for (i, stop) in stops.iter().enumerate() {
         // Con il filtro sulle linee servono più passaggi per trovarne abbastanza.
         let n = if stop.lines.is_empty() {
-            cfg.max_departures as u32 + 2
+            max_departures as u32 + 2
         } else {
             30
         };
@@ -85,12 +86,12 @@ struct Route {
     short_name: Option<String>,
 }
 
-pub fn parse_response(cfg: &Config, body: &[u8]) -> Result<Vec<Board>, serde_json::Error> {
+/// Passaggi delle paline `stops` (le stesse, nello stesso ordine, di [`build_request`]).
+pub fn parse_response(stops: &[&Stop], max_departures: u8, body: &[u8]) -> Result<Vec<Board>, serde_json::Error> {
     let resp: Response = serde_json::from_slice(body)?;
     let mut data = resp.data.unwrap_or_default();
 
-    let boards = cfg
-        .stops
+    let boards = stops
         .iter()
         .enumerate()
         .map(|(i, stop)| {
@@ -111,7 +112,7 @@ pub fn parse_response(cfg: &Config, body: &[u8]) -> Result<Vec<Board>, serde_jso
                 })
                 .collect();
             departures.sort_by_key(|d| d.unix);
-            departures.truncate(cfg.max_departures as usize);
+            departures.truncate(max_departures as usize);
 
             let title = format!("{}", stop.code);
 

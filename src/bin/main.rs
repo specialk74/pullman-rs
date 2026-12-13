@@ -36,10 +36,12 @@ use esp_radio::wifi::{
 };
 use mbedtls_rs::Tls;
 use pullman_rs::{
-    config::Config,
+    config::{Config, Stop},
     display::{self, Screen},
     gtt::{self, Board},
     https,
+    sntp,
+    timeutil,
 };
 use static_cell::StaticCell;
 use tinyrlibc as _;
@@ -92,8 +94,8 @@ async fn main(spawner: Spawner) -> ! {
             options::{ColorInversion, Orientation, Rotation},
         };
 
-        // Retroilluminazione: l'uscita resta in una statica, quindi sempre accesa.
-        mk_static!(Output<'static>, Output::new(p.GPIO1, Level::High, OutputConfig::default()));
+        // Retroilluminazione: la gestisce il task del display (spenta fuori orario).
+        let backlight = Output::new(p.GPIO1, Level::High, OutputConfig::default());
         let spi = Spi::new(
             p.SPI2,
             SpiConfig::default().with_frequency(Rate::from_mhz(40)).with_mode(Mode::_0),
@@ -112,7 +114,7 @@ async fn main(spawner: Spawner) -> ! {
             .invert_colors(ColorInversion::Inverted)
             .init(&mut Delay::new())
             .unwrap();
-        spawner.spawn(display::lcd::display_task(lcd).unwrap());
+        spawner.spawn(display::lcd::display_task(lcd, backlight).unwrap());
     }
     #[cfg(feature = "esp32c3")]
     {
@@ -156,7 +158,7 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         Interface::station(),
         embassy_net::Config::dhcpv4(Default::default()),
-        mk_static!(StackResources<4>, StackResources::new()),
+        mk_static!(StackResources<5>, StackResources::new()),
         seed,
     );
     spawner.spawn(wifi_task(controller, cfg.networks.clone()).unwrap());
@@ -165,20 +167,24 @@ async fn main(spawner: Spawner) -> ! {
     // --- Aggiornamento periodico dei passaggi ---
     let ssids = cfg.networks.iter().map(|(s, _)| format!("\"{s}\"")).collect::<Vec<_>>().join(" o ");
     let connecting = format!("Connessione a {ssids}...");
-    let request = gtt::build_request(&cfg);
     let refresh = Duration::from_secs(cfg.refresh_secs as u64);
     let retry = Duration::from_secs(15).min(refresh);
     let mut last: Option<(Vec<Board>, Option<i64>)> = None;
-    let mut server_time: Option<(i64, Instant)> = None;
+    // Ora corrente: (Unix UTC, istante locale in cui era valida), da NTP o da GTT.
+    let mut clock: Option<(i64, Instant)> = None;
+    let mut ntp_synced: Option<Instant> = None;
+    // Paline attive all'ultimo giro (per segnalare i cambi sul log).
+    let mut prev_active: Option<Vec<usize>> = None;
 
     loop {
         if !stack.is_config_up() {
-            if last.is_none() {
+            if last.is_none() && prev_active.as_ref().is_none_or(|a| !a.is_empty()) {
                 display::show_message("Pullman GTT", &[&connecting], false);
             }
             if with_timeout(Duration::from_secs(60), stack.wait_config_up()).await.is_err() {
                 match &last {
-                    Some((boards, updated)) => show_boards(boards, server_time, *updated, Some("Wi-Fi non connesso")),
+                    Some((boards, updated)) => show_boards(boards, clock, *updated, Some("Wi-Fi non connesso")),
+                    None if prev_active.as_ref().is_some_and(|a| a.is_empty()) => {}
                     None => display::show_message(
                         "Wi-Fi non connesso",
                         &[&format!("Reti {ssids} non raggiungibili o password errata."), "Controlla device.env."],
@@ -192,16 +198,65 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
 
+        // Ora da NTP all'avvio e poi ogni 6 ore (in orario la corregge anche GTT).
+        if ntp_synced.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600)) {
+            match sntp::now(stack).await {
+                Some(t) => {
+                    clock = Some((t, Instant::now()));
+                    ntp_synced = Some(Instant::now());
+                    let (h, m) = timeutil::local_hm(t);
+                    println!("Ora da NTP: {h:02}:{m:02}");
+                }
+                None => println!("NTP non risponde: uso l'ora delle risposte GTT"),
+            }
+        }
+
+        // Paline nella loro fascia oraria; se l'ora non è nota, tutte (la prima risposta
+        // GTT la fornisce e al giro dopo si filtra).
+        let now = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
+        let active: Vec<usize> = (0..cfg.stops.len())
+            .filter(|&i| {
+                now.is_none_or(|n| {
+                    let (wd, min) = timeutil::local_weekday_minute(n);
+                    cfg.stops[i].schedule.is_active(wd, min)
+                })
+            })
+            .collect();
+        if prev_active.as_ref() != Some(&active) {
+            let codes: Vec<&str> = active.iter().map(|&i| cfg.stops[i].code.as_str()).collect();
+            println!("Paline attive: {codes:?}");
+            if prev_active.is_some() {
+                last = None; // i dati vecchi riguardano altre paline
+            }
+            if active.is_empty() {
+                println!("Fuori orario: nessuna richiesta a GTT, display spento");
+                display::show(Screen::Off);
+            }
+            prev_active = Some(active.clone());
+        }
+
+        if active.is_empty() {
+            // Fuori orario: nessuna richiesta, display spento; si ricontrolla ogni 30 s.
+            Timer::after(Duration::from_secs(30)).await;
+            continue;
+        }
+
+        let stops: Vec<&Stop> = active.iter().map(|&i| &cfg.stops[i]).collect();
+        let request = gtt::build_request(&stops, cfg.max_departures);
         let error: &str = match https::post_graphql(stack, tls.reference(), &request).await {
             Ok(resp) => {
+                let had_time = clock.is_some();
                 if let Some(date) = resp.date {
-                    server_time = Some((date, Instant::now()));
+                    clock = Some((date, Instant::now()));
                 }
-                match gtt::parse_response(&cfg, &resp.body) {
+                if !had_time && clock.is_some() {
+                    continue; // ora nota solo adesso: si rifiltrano le paline per fascia
+                }
+                match gtt::parse_response(&stops, cfg.max_departures, &resp.body) {
                     Ok(boards) => {
-                        log_boards(&boards, server_time.map(|(t, _)| t));
-                        let updated = server_time.map(|(t, at)| t + at.elapsed().as_secs() as i64);
-                        show_boards(&boards, server_time, updated, None);
+                        log_boards(&boards, clock.map(|(t, _)| t));
+                        let updated = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
+                        show_boards(&boards, clock, updated, None);
                         last = Some((boards, updated));
                         Timer::after(refresh).await;
                         continue;
@@ -219,7 +274,7 @@ async fn main(spawner: Spawner) -> ! {
         };
 
         match &last {
-            Some((boards, updated)) => show_boards(boards, server_time, *updated, Some(error)),
+            Some((boards, updated)) => show_boards(boards, clock, *updated, Some(error)),
             None => display::show_message("Errore", &[error, "Riprovo tra poco."], true),
         }
         Timer::after(retry).await;
@@ -231,7 +286,7 @@ fn log_boards(boards: &[Board], now: Option<i64>) {
     for b in boards {
         println!("Palina {} ({}): {} passaggi", b.code, b.title, b.departures.len());
         for d in &b.departures {
-            let (h, m) = pullman_rs::timeutil::local_hm(d.unix);
+            let (h, m) = timeutil::local_hm(d.unix);
             let mins = now.map(|n| (d.unix - n).div_euclid(60)).unwrap_or(0);
             let rt = if d.realtime { "tempo reale" } else { "programmato" };
             println!("  {:>4}  {h:02}:{m:02}  tra {mins} min  ({rt})  {}", d.line, d.headsign);

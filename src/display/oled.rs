@@ -1,6 +1,6 @@
 //! OLED SSD1306 da 0,42" (72x40, monocromatico) delle schede ESP32-C3 con display integrato.
 //!
-//! Font 7x13 grassetto: 10 caratteri x 3 righe. Riga 1: "#NNN" e ora; righe 2-3: un passaggio per riga,
+//! Font 7x13 grassetto: 10 caratteri x 3 righe. Riga 1: numero di palina e ora; righe 2-3: un passaggio per riga,
 //! `linea  minuti` (l'orario solo se mancano più di 99 minuti), con `~` davanti ai minuti
 //! se l'orario è solo programmato.
 
@@ -34,23 +34,37 @@ pub fn init(i2c: I2c<'static, Blocking>) -> Option<Oled> {
 
 #[embassy_executor::task]
 pub async fn display_task(oled: Oled) {
-    super::run(OledRenderer(oled)).await
+    super::run(OledRenderer { oled, dark: false }).await
 }
 
-struct OledRenderer(Oled);
+struct OledRenderer {
+    oled: Oled,
+    dark: bool,
+}
 
 impl OledRenderer {
     fn rows(&mut self, rows: &[String]) {
-        self.0.clear_buffer();
+        if self.dark {
+            let _ = self.oled.set_display_on(true);
+            self.dark = false;
+        }
+        self.oled.clear_buffer();
         let style = MonoTextStyle::new(&FONT_7X13_BOLD, BinaryColor::On);
         for (i, row) in rows.iter().take(ROWS).enumerate() {
-            let _ = Text::with_baseline(&fit(row, COLS), Point::new(0, i as i32 * ROW_H), style, Baseline::Top).draw(&mut self.0);
+            let _ = Text::with_baseline(&fit(row, COLS), Point::new(0, i as i32 * ROW_H), style, Baseline::Top).draw(&mut self.oled);
         }
-        let _ = self.0.flush();
+        let _ = self.oled.flush();
     }
 }
 
 impl Renderer for OledRenderer {
+    fn off(&mut self) {
+        self.oled.clear_buffer();
+        let _ = self.oled.flush();
+        let _ = self.oled.set_display_on(false);
+        self.dark = true;
+    }
+
     fn message(&mut self, title: &str, lines: &[String], error: bool) {
         let mut rows = alloc::vec![if error { format!("! {title}") } else { String::from(title) }];
         for line in lines {
@@ -61,7 +75,7 @@ impl Renderer for OledRenderer {
 
     fn board(&mut self, p: &BoardPage<'_>) {
         let board = p.board;
-        // Riga 1: "#NNN" e ora (se ci sta), oppure "!" se l'ultimo aggiornamento è fallito.
+        // Riga 1: numero di palina e ora (se ci sta), oppure "!" se l'ultimo aggiornamento è fallito.
         let right = match (p.stale, p.now) {
             (Some(_), _) => String::from("!"),
             (None, Some(n)) if board.title.chars().count() + 6 <= COLS => {

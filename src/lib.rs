@@ -1,9 +1,11 @@
-//! Tabellone dei passaggi GTT (Torino) per Waveshare ESP32-S3-Touch-LCD-2.
+//! Tabellone dei passaggi GTT (Torino) per ESP32-C3 (OLED) e Waveshare ESP32-S3-Touch-LCD-2.
 //!
 //! - [`config`]: configurazione (Wi-Fi, paline, linee) letta da `device.env` in compilazione
 //! - [`gtt`]: query GraphQL all'API OpenTripPlanner di Muoversi a Torino e parsing
 //! - [`https`]: client HTTPS minimale (mbedtls) sopra embassy-net
-//! - [`display`]: disegno su LCD ST7789
+//! - [`schedule`]: fasce orarie in cui ogni palina è attiva
+//! - [`sntp`]: ora corrente da un server NTP
+//! - [`display`]: disegno su OLED SSD1306 o LCD ST7789
 
 #![no_std]
 
@@ -13,4 +15,6 @@ pub mod config;
 pub mod display;
 pub mod gtt;
 pub mod https;
+pub mod schedule;
+pub mod sntp;
 pub mod timeutil;

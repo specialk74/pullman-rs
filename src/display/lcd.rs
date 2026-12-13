@@ -34,11 +34,12 @@ const ROW_H: i32 = 24;
 const FOOTER_Y: i32 = 228;
 
 #[embassy_executor::task]
-pub async fn display_task(lcd: Lcd) {
-    super::run(LcdRenderer(lcd)).await
+pub async fn display_task(lcd: Lcd, backlight: Output<'static>) {
+    super::run(LcdRenderer(lcd, backlight)).await
 }
 
-struct LcdRenderer(Lcd);
+/// Display e retroilluminazione.
+struct LcdRenderer(Lcd, Output<'static>);
 
 fn rgb(r: u8, g: u8, b: u8) -> Rgb565 {
     Rgb888::new(r, g, b).into()
@@ -82,7 +83,13 @@ impl LcdRenderer {
 }
 
 impl Renderer for LcdRenderer {
+    fn off(&mut self) {
+        let _ = self.0.clear(Rgb565::BLACK);
+        self.1.set_low();
+    }
+
     fn message(&mut self, title: &str, lines: &[String], error: bool) {
+        self.1.set_high();
         let _ = self.0.clear(Rgb565::BLACK);
         self.header(title, "");
         let color = if error { error_fg() } else { Rgb565::WHITE };
@@ -100,6 +107,7 @@ impl Renderer for LcdRenderer {
     }
 
     fn board(&mut self, p: &BoardPage<'_>) {
+        self.1.set_high();
         let board = p.board;
         let clock = p
             .now

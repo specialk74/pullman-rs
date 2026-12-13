@@ -1,5 +1,5 @@
-//! Calcoli di data/ora senza librerie: l'ora corrente arriva dall'intestazione HTTP
-//! `Date` delle risposte del server, il fuso è quello italiano (CET/CEST).
+//! Calcoli di data/ora senza librerie: l'ora corrente arriva da NTP e dall'intestazione
+//! HTTP `Date` delle risposte del server, il fuso è quello italiano (CET/CEST).
 
 /// Giorni dal 1970-01-01 (algoritmo di H. Hinnant).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -43,6 +43,15 @@ pub fn italy_offset(unix: i64) -> i64 {
 pub fn local_hm(unix: i64) -> (u32, u32) {
     let secs = (unix + italy_offset(unix)).rem_euclid(86_400);
     ((secs / 3600) as u32, ((secs % 3600) / 60) as u32)
+}
+
+/// Giorno della settimana locale (0 = lunedì) e minuti dalla mezzanotte locale.
+pub fn local_weekday_minute(unix: i64) -> (u8, u16) {
+    let local = unix + italy_offset(unix);
+    // 1970-01-01 era giovedì (3 contando da lunedì = 0)
+    let weekday = (local.div_euclid(86_400) + 3).rem_euclid(7) as u8;
+    let minute = (local.rem_euclid(86_400) / 60) as u16;
+    (weekday, minute)
 }
 
 /// Interpreta una data HTTP (IMF-fixdate), es. `Sat, 12 Dec 2026 17:04:23 GMT`.

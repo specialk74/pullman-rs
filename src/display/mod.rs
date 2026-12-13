@@ -25,6 +25,8 @@ const PAGE_SECS: u64 = 10;
 /// Cosa deve mostrare il display.
 #[derive(Clone)]
 pub enum Screen {
+    /// Schermo spento (nessuna palina nella sua fascia oraria).
+    Off,
     Message {
         title: String,
         lines: Vec<String>,
@@ -68,6 +70,8 @@ pub struct BoardPage<'a> {
 
 /// Disegno su uno schermo concreto.
 pub(crate) trait Renderer {
+    /// Spegne lo schermo; il primo disegno successivo lo riaccende.
+    fn off(&mut self);
     fn message(&mut self, title: &str, lines: &[String], error: bool);
     fn board(&mut self, page: &BoardPage<'_>);
 }
@@ -93,6 +97,12 @@ pub(crate) async fn run(mut r: impl Renderer) -> ! {
 
         match &screen {
             None => {}
+            Some(Screen::Off) => {
+                if last_key.is_none() {
+                    r.off();
+                    last_key = Some((0, 0));
+                }
+            }
             Some(Screen::Message { title, lines, error }) => {
                 if last_key.is_none() {
                     r.message(title, lines, *error);

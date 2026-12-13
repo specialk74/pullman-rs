@@ -18,8 +18,13 @@ una o due reti Wi-Fi (la seconda è di riserva, indirizzo via DHCP), da una a se
 con le linee da mostrare, intervallo di aggiornamento e passaggi per palina.
 
 ```
-STOP1=470 | 56, 13 | Casa      # numero palina | linee (vuoto = tutte) | nome
+STOP1=470 | 56, 13 | Lun-Sab 07:30-09:00   # numero palina | linee (vuoto = tutte) | orari
 ```
+
+Orari: fasce `giorni HH:MM-HH:MM` separate da virgola (es. `Lun-Ven 07:30-09:00, Sab
+10:00-12:00`); vuoto = sempre. Fuori dalle sue fasce una palina non viene chiesta a GTT
+né mostrata; se nessuna è attiva il display si spegne e non parte nessuna richiesta.
+L'ora arriva da NTP (`pool.ntp.org`) all'avvio e ogni 6 ore.
 
 Viene letto in compilazione (`build.rs`, stesso sistema di cronotermo): dopo una modifica
 si ricompila e si riflasha. Gli errori (es. numero di palina non valido) fermano la

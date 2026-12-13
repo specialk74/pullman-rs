@@ -6,6 +6,8 @@ use alloc::{
     vec::Vec,
 };
 
+use crate::schedule::Schedule;
+
 /// Righe (passaggi) che stanno sul display per ogni palina.
 pub const MAX_ROWS: u8 = 8;
 
@@ -24,8 +26,8 @@ pub struct Stop {
     pub code: String,
     /// Linee da mostrare; vuoto = tutte.
     pub lines: Vec<String>,
-    /// Nome da mostrare; vuoto = nome ufficiale della fermata.
-    pub name: String,
+    /// Quando la palina è attiva (richieste e display); vuoto = sempre.
+    pub schedule: Schedule,
 }
 
 impl Config {
@@ -62,7 +64,8 @@ impl Config {
 }
 
 impl Stop {
-    /// `numero | linee separate da virgola | nome`; `None` se vuota.
+    /// `numero | linee separate da virgola | fasce orarie`; `None` se vuota.
+    /// Le fasce sono già state controllate da build.rs.
     fn parse(s: &str) -> Option<Self> {
         let mut parts = s.split('|').map(str::trim);
         let code = parts.next().filter(|c| !c.is_empty())?.to_string();
@@ -74,8 +77,8 @@ impl Stop {
             .filter(|l| !l.is_empty())
             .map(|l| l.to_ascii_uppercase())
             .collect();
-        let name = parts.next().unwrap_or("").to_string();
-        Some(Stop { code, lines, name })
+        let schedule = Schedule::parse(parts.next().unwrap_or("")).unwrap_or_default();
+        Some(Stop { code, lines, schedule })
     }
 
     /// Vero se la linea va mostrata secondo il filtro della palina.
