@@ -36,7 +36,17 @@ pub struct Stop {
     pub schedule: Schedule,
 }
 
-/// Le impostazioni di `device.env`, compilate nel firmware.
+/// Versione del firmware: quella della release (CI) o, compilato a mano, quella di Cargo.toml.
+pub const VERSION: &str = match option_env!("PULLMAN_FW_VERSION") {
+    Some(v) => v,
+    None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
+
+/// Firmware generico (`DEVICE_ENV=none`, quello delle release): nessuna configurazione
+/// compilata, si usa quella salvata nella flash.
+pub const GENERIC: bool = matches!(env!("CFG_GENERIC").as_bytes(), b"1");
+
+/// Le impostazioni di `device.env`, compilate nel firmware (vuote se [`GENERIC`]).
 pub fn compiled_settings() -> Settings {
     let values = [
         ("WIFI_SSID", env!("CFG_WIFI_SSID")),

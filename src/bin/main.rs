@@ -145,22 +145,42 @@ async fn main(spawner: Spawner) -> ! {
     let mut flash = esp_hal::flash::Flash::new(p.FLASH, Default::default()).expect("flash");
     let compiled = config::compiled_settings();
     let base = settings::fingerprint(&compiled);
-    let current = match storage::load(&mut flash) {
-        Ok(Some((b, saved))) if b == base => {
-            println!("Configurazione: quella salvata dalla pagina web");
-            saved
-        }
-        Ok(Some(_)) => {
-            println!("Configurazione: device.env è cambiato dall'ultimo salvataggio, uso device.env");
-            compiled
-        }
-        Ok(None) => {
-            println!("Configurazione: device.env");
-            compiled
-        }
+    println!("Pullman GTT {}{}", config::VERSION, if config::GENERIC { " (generico)" } else { "" });
+    let saved = match storage::load(&mut flash) {
+        Ok(v) => v,
         Err(e) => {
-            println!("Lettura della configurazione salvata fallita ({e:?}): uso device.env");
-            compiled
+            println!("Lettura della configurazione salvata fallita: {e:?}");
+            None
+        }
+    };
+    // Impronta del device.env di riferimento, scritta con ogni salvataggio dalla pagina web.
+    // Il firmware generico tiene quella già salvata: così un device.env rimesso via USB
+    // vale solo se è davvero diverso da quello di partenza.
+    let (base, current) = match saved {
+        // Firmware delle release (OTA): vale sempre quella salvata.
+        Some((b, saved)) if config::GENERIC => {
+            println!("Configurazione: quella salvata nella flash");
+            (b, saved)
+        }
+        Some((b, saved)) if b == base => {
+            println!("Configurazione: quella salvata (pagina web o device.env)");
+            (b, saved)
+        }
+        None if config::GENERIC => {
+            println!("Nessuna configurazione nella flash: flasha via USB un firmware con device.env");
+            display::show_message("Senza config.", &["Flasha via USB", "con device.env"], true);
+            loop {
+                Timer::after(Duration::from_secs(3600)).await;
+            }
+        }
+        // device.env nuovo o diverso: vale lui, e si salva, così lo ritrova anche un
+        // firmware generico installato dopo via OTA.
+        _ => {
+            println!("Configurazione: device.env (salvata nella flash)");
+            if let Err(e) = storage::save(&mut flash, base, &compiled) {
+                println!("Salvataggio della configurazione fallito: {e:?}");
+            }
+            (base, compiled)
         }
     };
     let mut cfg = Config::from_settings(&current);
@@ -286,6 +306,7 @@ async fn main(spawner: Spawner) -> ! {
 
         if active.is_empty() {
             // Fuori orario: nessuna richiesta, display spento; si ricontrolla ogni 30 s.
+            web::set_gtt_status(web::GttStatus::OffHours);
             new_cfg = pause(Duration::from_secs(30)).await;
             continue;
         }
@@ -303,6 +324,7 @@ async fn main(spawner: Spawner) -> ! {
                 }
                 match gtt::parse_response(&stops, cfg.max_departures, &resp.body) {
                     Ok(boards) => {
+                        web::set_gtt_status(web::GttStatus::Ok);
                         log_boards(&boards, clock.map(|(t, _)| t));
                         let updated = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
                         show_boards(&boards, clock, updated, None);
@@ -322,6 +344,7 @@ async fn main(spawner: Spawner) -> ! {
             }
         };
 
+        web::set_gtt_status(web::GttStatus::Error);
         match &last {
             Some((boards, updated)) => show_boards(boards, clock, *updated, Some(error)),
             None => display::show_message("Errore", &[error, "Riprovo tra poco."], true),

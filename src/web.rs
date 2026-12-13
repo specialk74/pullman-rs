@@ -7,6 +7,12 @@
 //! - `GET /config.env`: backup delle impostazioni, senza reti Wi-Fi e password
 //! - `POST /upload`: ripristino da un backup: aggiorna solo le chiavi presenti nel file,
 //!   reti Wi-Fi e password escluse
+//! - `GET /version`: `pullman <versione> <slot> <chip> <stato GTT>`, per il Raspberry Pi
+//!   (stato GTT: `ok`, `errore`, `fuori-orario` o `-` se non ancora chiesto)
+//! - `POST /ota`: corpo = immagine del firmware (vedi [`crate::ota`]); poi riavvio
+//! - `POST /rollback`: torna al firmware di prima (l'altro slot) e riavvia
+
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use alloc::{
     format,
@@ -22,7 +28,8 @@ use esp_bootloader_esp_idf::partitions::FlashStorage;
 use esp_println::println;
 
 use crate::{
-    config::Config,
+    config::{self, Config},
+    ota,
     settings::{self, KEYS, STOP_KEYS, Settings, WIFI_KEYS},
     storage,
 };
@@ -30,12 +37,39 @@ use crate::{
 /// Nuova configurazione da applicare (la riceve il ciclo principale).
 pub static CONFIG_UPDATE: Signal<CriticalSectionRawMutex, Config> = Signal::new();
 
+/// Esito dell'ultima richiesta a GTT, per `/version` (il Pi lo controlla dopo un OTA).
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum GttStatus {
+    Unknown = 0,
+    Ok = 1,
+    Error = 2,
+    OffHours = 3,
+}
+
+static GTT_STATUS: AtomicU8 = AtomicU8::new(GttStatus::Unknown as u8);
+
+pub fn set_gtt_status(s: GttStatus) {
+    GTT_STATUS.store(s as u8, Ordering::Relaxed);
+}
+
+fn gtt_status() -> &'static str {
+    match GTT_STATUS.load(Ordering::Relaxed) {
+        1 => "ok",
+        2 => "errore",
+        3 => "fuori-orario",
+        _ => "-",
+    }
+}
+
 const MAX_HEADER: usize = 2048;
 const MAX_BODY: usize = 8192;
 
 struct Request {
     method: String,
     path: String,
+    content_length: Option<usize>,
+    /// Corpo intero; per `POST /ota` solo i primi byte arrivati con l'intestazione.
     body: Vec<u8>,
 }
 
@@ -44,6 +78,7 @@ type Notice = Option<(String, bool)>;
 
 #[embassy_executor::task]
 pub async fn web_task(stack: Stack<'static>, mut flash: FlashStorage<'static>, mut current: Settings, base: u32) {
+    let slot = ota::start(&mut flash, stack).await;
     let mut rx = [0u8; 2048];
     let mut tx = [0u8; 2048];
     loop {
@@ -57,7 +92,24 @@ pub async fn web_task(stack: Stack<'static>, mut flash: FlashStorage<'static>, m
             println!("Web: {} {}", req.method, req.path);
             let path = req.path.split('?').next().unwrap_or("");
             let _ = match (req.method.as_str(), path) {
-                ("GET", "/") => send_page(&mut socket, &current, None).await,
+                ("GET", "/") => send_page(&mut socket, &current, None, &slot).await,
+                ("GET", "/version") => {
+                    let v = format!("pullman {} {slot} {} {}\n", config::VERSION, ota::CHIP.0, gtt_status());
+                    respond(&mut socket, "200 OK", "text/plain; charset=utf-8", "", v.as_bytes()).await
+                }
+                ("POST", "/ota") => {
+                    let result = match req.content_length {
+                        None => Err(("411 Length Required", String::from("manca Content-Length"))),
+                        Some(total) => ota::receive(&mut socket, &mut flash, total, &req.body).await,
+                    };
+                    reboot = result.is_ok();
+                    reply_text(&mut socket, result).await
+                }
+                ("POST", "/rollback") => {
+                    let result = ota::rollback(&mut flash);
+                    reboot = result.is_ok();
+                    reply_text(&mut socket, result).await
+                }
                 ("GET", "/config.env") => {
                     let body = format!(
                         "# Configurazione Pullman GTT (senza reti Wi-Fi e password)\n{}",
@@ -77,15 +129,15 @@ pub async fn web_task(stack: Stack<'static>, mut flash: FlashStorage<'static>, m
                     let candidate = from_form(&current, &form);
                     let (notice, shown, r) = apply(&mut flash, base, &mut current, candidate, None);
                     reboot = r;
-                    send_page(&mut socket, &shown, notice).await
+                    send_page(&mut socket, &shown, notice, &slot).await
                 }
                 ("POST", "/upload") => {
                     let form = parse_form(&req.body);
                     let text = form.iter().find(|(k, _)| k == "file").map(|(_, v)| v.as_str()).unwrap_or("");
                     match settings::parse(text) {
-                        Err(e) => send_page(&mut socket, &current, Some((format!("File non valido: {e}"), true))).await,
+                        Err(e) => send_page(&mut socket, &current, Some((format!("File non valido: {e}"), true)), &slot).await,
                         Ok(parsed) if parsed.is_empty() => {
-                            send_page(&mut socket, &current, Some(("Il file non contiene impostazioni.".into(), true))).await
+                            send_page(&mut socket, &current, Some(("Il file non contiene impostazioni.".into(), true)), &slot).await
                         }
                         Ok(parsed) => {
                             let mut candidate = current.clone();
@@ -96,7 +148,7 @@ pub async fn web_task(stack: Stack<'static>, mut flash: FlashStorage<'static>, m
                             }
                             let (notice, shown, r) = apply(&mut flash, base, &mut current, candidate, Some(note));
                             reboot = r;
-                            send_page(&mut socket, &shown, notice).await
+                            send_page(&mut socket, &shown, notice, &slot).await
                         }
                     }
                 }
@@ -108,7 +160,7 @@ pub async fn web_task(stack: Stack<'static>, mut flash: FlashStorage<'static>, m
         Timer::after(Duration::from_millis(100)).await;
         socket.abort();
         if reboot {
-            println!("Reti Wi-Fi cambiate: riavvio");
+            println!("Riavvio");
             Timer::after(Duration::from_secs(1)).await;
             esp_hal::system::software_reset();
         }
@@ -201,15 +253,19 @@ async fn read_request(socket: &mut TcpSocket<'_>) -> Option<Request> {
     let mut first = lines.next()?.split(' ');
     let method = first.next()?.to_string();
     let path = first.next()?.to_string();
-    let content_length = lines
+    let content_length_header = lines
         .filter_map(|l| l.split_once(':'))
         .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+    let mut body = buf.split_off(header_end);
+    // L'immagine del firmware arriva a pezzi direttamente nella flash (ota::receive).
+    if method == "POST" && path.split('?').next() == Some("/ota") {
+        return Some(Request { method, path, content_length: content_length_header, body });
+    }
+    let content_length = content_length_header.unwrap_or(0);
     if content_length > MAX_BODY {
         return None;
     }
-    let mut body = buf.split_off(header_end);
     while body.len() < content_length {
         let n = socket.read(&mut chunk).await.ok()?;
         if n == 0 {
@@ -218,7 +274,7 @@ async fn read_request(socket: &mut TcpSocket<'_>) -> Option<Request> {
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
-    Some(Request { method, path, body })
+    Some(Request { method, path, content_length: content_length_header, body })
 }
 
 async fn respond(
@@ -236,8 +292,19 @@ async fn respond(
     socket.write_all(body).await
 }
 
-async fn send_page(socket: &mut TcpSocket<'_>, s: &Settings, notice: Notice) -> Result<(), embassy_net::tcp::Error> {
-    let html = page(s, notice);
+async fn reply_text(socket: &mut TcpSocket<'_>, result: Result<String, ota::HttpError>) -> Result<(), embassy_net::tcp::Error> {
+    let (status, text) = match result {
+        Ok(t) => ("200 OK", t),
+        Err((status, t)) => {
+            println!("OTA: {status}: {t}");
+            (status, t + "\n")
+        }
+    };
+    respond(socket, status, "text/plain; charset=utf-8", "", text.as_bytes()).await
+}
+
+async fn send_page(socket: &mut TcpSocket<'_>, s: &Settings, notice: Notice, slot: &str) -> Result<(), embassy_net::tcp::Error> {
+    let html = page(s, notice, slot);
     respond(socket, "200 OK", "text/html; charset=utf-8", "", html.as_bytes()).await
 }
 
@@ -290,7 +357,7 @@ fn esc(s: &str) -> String {
     out
 }
 
-fn page(s: &Settings, notice: Notice) -> String {
+fn page(s: &Settings, notice: Notice, slot: &str) -> String {
     let get = |k: &str| esc(s.get(k).map(String::as_str).unwrap_or(""));
     let mut h = String::with_capacity(8192);
     h.push_str(concat!(
@@ -360,7 +427,11 @@ fn page(s: &Settings, notice: Notice) -> String {
         "<script>async function up(){const f=document.getElementById('f').files[0];",
         "if(!f){alert('Scegli un file');return}",
         "document.getElementById('t').value=await f.text();document.getElementById('up').submit()}</script>",
-        "</body></html>",
+    ));
+    h.push_str(&format!(
+        "<p><small>Firmware {} ({}, slot {slot}). Aggiornamenti automatici dal Raspberry Pi.</small></p></body></html>",
+        config::VERSION,
+        ota::CHIP.0
     ));
     h
 }

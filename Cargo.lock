@@ -2415,6 +2415,7 @@ dependencies = [
  "mipidsi",
  "serde",
  "serde_json",
+ "sha2",
  "ssd1306",
  "static_cell",
  "tinyrlibc",

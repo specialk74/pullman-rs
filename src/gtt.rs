@@ -114,7 +114,7 @@ pub fn parse_response(stops: &[&Stop], max_departures: u8, body: &[u8]) -> Resul
             departures.sort_by_key(|d| d.unix);
             departures.truncate(max_departures as usize);
 
-            let title = format!("{}", stop.code);
+            let title = stop.code.clone();
 
             Board {
                 code: stop.code.clone(),

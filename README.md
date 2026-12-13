@@ -63,6 +63,31 @@ Solo compilazione: `cargo build-c3` / `cargo build-s3`.
 Nel monitor seriale si vedono le reti Wi-Fi trovate (con il segnale), l'indirizzo IP e,
 a ogni aggiornamento, i passaggi di ogni palina.
 
+## Aggiornamenti via rete (OTA)
+
+Stesso sistema dei sensori di cronotermo:
+
+1. A ogni push su `main` la CI (`.github/workflows/ci.yml`) compila il **firmware
+   generico** (`DEVICE_ENV=none`: senza configurazione né password) per C3 e S3 e, se il
+   firmware è cambiato, pubblica la release `v<versione>` con `pullman-esp32c3.bin`,
+   `pullman-esp32s3.bin` e `SHA256SUMS`. Versione: `tools/version.sh` (0.1.0, 0.1.1, ...).
+2. Sul Raspberry Pi `tools/update-pullman.sh --auto`, da cron ogni 5 minuti, chiede a
+   GitHub l'ultima release; se una scheda di `BOARDS` (in `~/pullman/pullman.env`) ha una
+   versione diversa, le manda l'immagine del suo chip (`POST /ota`), aspetta che torni in
+   rete con la versione nuova e, se prima riceveva i passaggi da GTT, che ci riesca ancora;
+   altrimenti `POST /rollback` al firmware di prima. Avvisi su Telegram come cronotermo.
+   Installazione: vedi l'intestazione di `tools/update-pullman.sh`. Log: `~/pullman/update.log`.
+3. La scheda scrive l'immagine nello slot libero (`ota_0`/`ota_1` di `partitions.csv`), la
+   controlla (chip, segmenti, checksum, SHA-256) e solo allora la attiva e si riavvia.
+
+Il firmware generico usa la configurazione salvata nella flash: ogni firmware compilato
+con `device.env` (USB) la salva lì all'avvio. Quindi il **primo** firmware va flashato via
+USB (`cargo c3` / `cargo s3`, che scrive anche la tabella delle partizioni con i due slot);
+da lì in poi gli aggiornamenti arrivano dal Pi.
+
+- `GET /version` → `pullman <versione> <slot> <chip> <stato GTT>` (es. `pullman 0.1.7 Ota1 esp32c3 ok`).
+- A mano dal Mac: `tools/ota.sh c3 <ip>` (con `DEVICE_ENV=none` per il firmware generico).
+
 ## Display
 
 - **OLED (C3):** font 7x13 grassetto; riga 1 "#NNN" (numero di palina) e ora (`!` se

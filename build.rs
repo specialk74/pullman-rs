@@ -2,6 +2,11 @@
 //! del tabellone (Wi-Fi, paline, linee), che finisce nel binario come variabili d'ambiente di
 //! compilazione (`env!` in src/config.rs). Stesso sistema del firmware di cronotermo.
 //! `DEVICE_ENV=altro.env` usa un altro file.
+//!
+//! `DEVICE_ENV=none` compila un firmware generico, senza configurazione né password: è quello
+//! della CI, pubblicato nelle release GitHub e installato dal Raspberry Pi via OTA. Usa la
+//! configurazione già salvata nella flash della scheda (src/storage.rs).
+//! `PULLMAN_FW_VERSION` (dalla CI) è la versione scritta nel firmware.
 
 extern crate alloc;
 
@@ -158,6 +163,15 @@ fn linker_be_nice() {
 fn device_config() {
     let path = std::env::var("DEVICE_ENV").unwrap_or_else(|_| "device.env".into());
     println!("cargo:rerun-if-env-changed=DEVICE_ENV");
+    println!("cargo:rerun-if-env-changed=PULLMAN_FW_VERSION");
+    if path == "none" {
+        println!("cargo:rustc-env=CFG_GENERIC=1");
+        for (k, default) in settings::KEYS {
+            println!("cargo:rustc-env=CFG_{k}={default}");
+        }
+        return;
+    }
+    println!("cargo:rustc-env=CFG_GENERIC=0");
     println!("cargo:rerun-if-changed={path}");
     println!("cargo:rerun-if-changed=src/settings.rs");
     println!("cargo:rerun-if-changed=src/schedule.rs");

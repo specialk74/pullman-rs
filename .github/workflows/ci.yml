@@ -1,0 +1,152 @@
+# A ogni push: controlli (clippy) e firmware generico per ESP32-C3 ed ESP32-S3, senza
+# configurazione né password (DEVICE_ENV=none): la configurazione è nella flash di ogni
+# scheda, quindi il binario è lo stesso per tutte e può stare in una release pubblica.
+#
+# Su main, se il firmware è cambiato, pubblica una GitHub Release v<versione>
+# (tools/version.sh: la versione dell'ultimo commit che ha toccato il firmware), che il
+# Raspberry Pi installa da solo sulle schede via OTA (tools/update-pullman.sh, da cron).
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DEVICE_ENV: none
+
+jobs:
+  firmware:
+    name: Firmware ${{ matrix.chip }}
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    strategy:
+      matrix:
+        include:
+          - chip: esp32c3
+            target: riscv32imc-unknown-none-elf
+            feature: esp32c3
+            alias: build-c3
+          - chip: esp32s3
+            target: xtensa-esp32s3-none-elf
+            feature: esp32s3
+            alias: build-s3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tools/version.sh conta i commit
+
+      - name: Versione del firmware
+        id: version
+        run: |
+          commit=$(git log -1 --format=%H -- src Cargo.toml Cargo.lock build.rs .cargo partitions.csv rust-toolchain.toml)
+          version=$(tools/version.sh "$commit")
+          echo "PULLMAN_FW_VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### Firmware ${{ matrix.chip }} $version (commit ${commit:0:7})" >> "$GITHUB_STEP_SUMMARY"
+
+      # La toolchain `esp` (rust-toolchain.toml) serve a entrambi i chip: la stessa del Mac.
+      - name: Toolchain esp (espup)
+        uses: esp-rs/xtensa-toolchain@v1.7.0
+        with:
+          default: false
+          version: "1.100.0.0"
+          buildtargets: esp32s3
+          ldproxy: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.chip }}
+
+      - name: Librerie per espflash
+        run: sudo apt-get install -y --no-install-recommends libudev-dev
+
+      - name: espflash
+        uses: taiki-e/install-action@v2
+        with:
+          tool: espflash@4
+
+      - name: Clippy
+        run: cargo clippy --release --features ${{ matrix.feature }} --target ${{ matrix.target }} -- -D warnings
+
+      - name: Build e immagine OTA
+        run: |
+          cargo ${{ matrix.alias }}
+          mkdir -p dist
+          image=dist/pullman-${{ matrix.chip }}.bin
+          espflash save-image --chip ${{ matrix.chip }} target/${{ matrix.target }}/release/pullman-rs "$image"
+          # immagine ESP (magic 0xE9) con la versione dentro
+          [[ $(head -c1 "$image" | od -An -tx1 | tr -d ' ') == e9 ]]
+          grep -aqF "$PULLMAN_FW_VERSION" "$image"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware-${{ matrix.chip }}
+          path: dist/
+          retention-days: 7
+
+  release:
+    name: Release
+    needs: firmware
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # note della release
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: firmware-*
+          path: dist
+          merge-multiple: true
+
+      - name: GitHub Release v${{ needs.firmware.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.firmware.outputs.version }}
+        run: |
+          # firmware non cambiato (es. solo README): la release c'è già
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$VERSION esiste già: niente da pubblicare"
+            exit 0
+          fi
+          (cd dist && sha256sum -- *.bin > SHA256SUMS && cat SHA256SUMS)
+          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          {
+            echo "Commit: $GITHUB_SHA"
+            echo
+            git log --no-merges --format='- %s (%h)' -n 50 ${prev:+"$prev..HEAD"}
+          } > notes.md
+          gh release create "v$VERSION" dist/*.bin dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Pullman GTT $VERSION" \
+            --notes-file notes.md
+
+      # si tengono solo le ultime 5 release (le più vecchie, e i loro tag, vengono cancellate)
+      - name: Tengo solo le ultime 5 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: 5
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts \
+              --json tagName,createdAt --jq "sort_by(.createdAt) | reverse | .[$KEEP:] | .[].tagName" |
+          while read -r tag; do
+            echo "cancello $tag"
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          done
