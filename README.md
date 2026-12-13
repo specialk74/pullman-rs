@@ -221,6 +221,23 @@ rest:
 Da lì un'automazione può, per esempio, avvisare sul telefono o su uno smart speaker
 quando il sensore scende sotto i 5 minuti.
 
+### Avvisi su Alexa
+
+`tools/homeassistant/pullman_bus.yaml` è un pacchetto pronto (installato in
+`/config/packages/`, con `packages: !include_dir_named packages` sotto `homeassistant:`):
+"Alexa, avvertimi quando arriva il 35" → Alexa dice tra quanti minuti arriva il 35 (alla palina 903),
+poi lo annuncia sull'Echo del salone a 5, 4, 3, 2 e 1 minuto e quando arriva, e l'avviso
+si spegne da solo (dopo un'ora comunque). Stessa cosa per l'81 (palina 6021). Gli
+interruttori `input_boolean.avviso_bus_35` / `_81` arrivano ad Alexa con `emulated_hue`
+(in `configuration.yaml`). Serve l'integrazione Alexa Media Player.
+
+Le frasi sono routine dell'app Alexa (una per linea, la frase è fissa):
+- `avvertimi quando arriva il 35` → Casa intelligente → Avviso 35 → Accendi
+- `avvertimi quando arriva l'81` → Avviso 81 → Accendi
+- `non avvertirmi più del 35` / `dell'81` → Spegni (facoltative)
+
+Senza routine funzionano comunque "Alexa, accendi/spegni avviso 35".
+
 ## Riavvii automatici
 
 - **Watchdog hardware:** se il firmware si blocca per più di 60 secondi, la scheda si

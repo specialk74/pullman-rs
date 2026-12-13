@@ -1,0 +1,153 @@
+# Avvisi su Alexa per l'arrivo dei bus GTT, dai dati del tabellone Pullman
+# (http://<scheda>/departures.json). Pacchetto Home Assistant: va in /config/packages/
+# con, in configuration.yaml:
+#
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# Uso: "Alexa, avvertimi quando arriva il 35" (routine dell'app Alexa che accende
+# "Avviso 35", interruttore esposto ad Alexa con emulated_hue; senza routine: "Alexa,
+# accendi avviso 35"). Alexa risponde tra quanti minuti arriva il bus, poi annuncia a 5,
+# 4, 3, 2 e 1 minuto; quando il bus arriva lo dice e l'avviso si spegne da solo.
+# "Alexa, non avvertirmi più del 35" (routine che spegne "Avviso 35") lo interrompe
+# prima. Dopo un'ora resta comunque spento.
+#
+# Funziona solo quando la palina è nella sua fascia oraria (fuori orario la scheda non
+# chiede i passaggi a GTT). "circa" = orario solo programmato, senza tempo reale.
+
+input_boolean:
+  avviso_bus_35:
+    name: "Avviso 35"
+    icon: mdi:bus-clock
+  avviso_bus_81:
+    name: "Avviso 81"
+    icon: mdi:bus-clock
+
+rest:
+  - resource: http://192.168.1.96/departures.json
+    scan_interval: 15
+    timeout: 8
+    sensor:
+      # Minuti al prossimo passaggio della linea alla sua palina (vuoto se non ce n'è)
+      - name: "Bus 35 minuti"
+        unique_id: pullman_bus_35_minuti
+        unit_of_measurement: "min"
+        value_template: >
+          {% set s = value_json.stops | selectattr('stop', 'eq', '903') | list %}
+          {% set d = (s[0].departures if s else []) | selectattr('line', 'eq', '35') | list %}
+          {{ d[0].minutes if d and d[0].minutes is not none else none }}
+      - name: "Bus 81 minuti"
+        unique_id: pullman_bus_81_minuti
+        unit_of_measurement: "min"
+        value_template: >
+          {% set s = value_json.stops | selectattr('stop', 'eq', '6021') | list %}
+          {% set d = (s[0].departures if s else []) | selectattr('line', 'eq', '81') | list %}
+          {{ d[0].minutes if d and d[0].minutes is not none else none }}
+    binary_sensor:
+      # Il prossimo passaggio è in tempo reale (GPS) o solo da orario programmato
+      - name: "Bus 35 tempo reale"
+        unique_id: pullman_bus_35_tempo_reale
+        value_template: >
+          {% set s = value_json.stops | selectattr('stop', 'eq', '903') | list %}
+          {% set d = (s[0].departures if s else []) | selectattr('line', 'eq', '35') | list %}
+          {{ d[0].realtime if d else false }}
+      - name: "Bus 81 tempo reale"
+        unique_id: pullman_bus_81_tempo_reale
+        value_template: >
+          {% set s = value_json.stops | selectattr('stop', 'eq', '6021') | list %}
+          {% set d = (s[0].departures if s else []) | selectattr('line', 'eq', '81') | list %}
+          {{ d[0].realtime if d else false }}
+
+automation:
+  # Avviso acceso: subito tra quanti minuti arriva il bus.
+  - id: pullman_bus_avviso_acceso
+    alias: "Bus: avviso acceso"
+    mode: parallel
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.avviso_bus_35
+        to: "on"
+        id: "35"
+      - trigger: state
+        entity_id: input_boolean.avviso_bus_81
+        to: "on"
+        id: "81"
+    actions:
+      - variables:
+          linea: "{{ trigger.id }}"
+          m: "{{ states('sensor.bus_' ~ linea ~ '_minuti') | int(-99) }}"
+          circa: "{{ '' if is_state('binary_sensor.bus_' ~ linea ~ '_tempo_reale', 'on') else 'circa ' }}"
+      - action: notify.alexa_media
+        data:
+          target: media_player.salone
+          message: >
+            {% if m == -99 %}Adesso non ci sono passaggi del {{ linea }}: niente avviso.
+            {% elif m <= 0 %}Il {{ linea }} sta arrivando.
+            {% else %}Il {{ linea }} arriva tra {{ circa }}{{ m }} {{ 'minuto' if m == 1 else 'minuti' }}. Ti avviso.{% endif %}
+          data:
+            type: announce
+      - if: "{{ m <= 0 }}"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: "input_boolean.avviso_bus_{{ linea }}"
+
+  # Minuti che scendono: annuncio a 5, 4, 3, 2, 1; bus arrivato: annuncio e avviso spento.
+  - id: pullman_bus_minuti
+    alias: "Bus: annunci minuti"
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: sensor.bus_35_minuti
+        id: "35"
+      - trigger: state
+        entity_id: sensor.bus_81_minuti
+        id: "81"
+    conditions:
+      - condition: template
+        value_template: "{{ is_state('input_boolean.avviso_bus_' ~ trigger.id, 'on') }}"
+    actions:
+      - variables:
+          linea: "{{ trigger.id }}"
+          m: "{{ trigger.to_state.state | int(-99) }}"
+          prima: "{{ trigger.from_state.state | int(99) }}"
+          circa: "{{ '' if is_state('binary_sensor.bus_' ~ linea ~ '_tempo_reale', 'on') else 'circa ' }}"
+          # Arrivato: minuti a zero, oppure il primo della lista è già il bus dopo
+          # (minuti che risalgono, o linea sparita) quando mancavano 2 minuti o meno.
+          arrivato: "{{ (m != -99 and m <= 0) or (prima <= 2 and (m == -99 or m > prima)) }}"
+      - choose:
+          - conditions: "{{ arrivato }}"
+            sequence:
+              - action: notify.alexa_media
+                data:
+                  target: media_player.salone
+                  message: "Il {{ linea }} sta arrivando."
+                  data:
+                    type: announce
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: "input_boolean.avviso_bus_{{ linea }}"
+          - conditions: "{{ 1 <= m <= 5 and m < prima }}"
+            sequence:
+              - action: notify.alexa_media
+                data:
+                  target: media_player.salone
+                  message: "Il {{ linea }} arriva tra {{ circa }}{{ m }} {{ 'minuto' if m == 1 else 'minuti' }}."
+                  data:
+                    type: announce
+
+  # Avviso dimenticato acceso: si spegne da solo dopo un'ora.
+  - id: pullman_bus_avviso_scaduto
+    alias: "Bus: avviso scaduto"
+    mode: parallel
+    triggers:
+      - trigger: state
+        entity_id:
+          - input_boolean.avviso_bus_35
+          - input_boolean.avviso_bus_81
+        to: "on"
+        for: "01:00:00"
+    actions:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: "{{ trigger.entity_id }}"
