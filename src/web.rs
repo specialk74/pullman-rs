@@ -9,6 +9,8 @@
 //!   reti Wi-Fi e password escluse
 //! - `GET /version`: `pullman <versione> <slot> <chip> <stato GTT>`, per il Raspberry Pi
 //!   (stato GTT: `ok`, `errore`, `fuori-orario` o `-` se non ancora chiesto)
+//! - `GET /departures.json`: passaggi in JSON, per Home Assistant (vedi
+//!   [`status::departures_json`])
 //! - `GET /status`: stato in testo (firmware, Wi-Fi e segnale, da quanto è accesa, ultimo
 //!   aggiornamento e ultimo errore), come nella pagina
 //! - `POST /ota`: corpo = immagine del firmware (vedi [`crate::ota`]); poi riavvio
@@ -168,6 +170,10 @@ async fn handle(socket: &mut TcpSocket<'_>, req: Request, st: &mut WebState) -> 
     let path = req.path.split('?').next().unwrap_or("");
     let _ = match (req.method.as_str(), path) {
         ("GET", "/") => send_page(socket, &st.current, None, &st.slot).await,
+        ("GET", "/departures.json") => {
+            let json = status::departures_json();
+            respond(socket, "200 OK", "application/json", "", json.as_bytes()).await
+        }
         ("GET", "/status") => {
             let text: String = status_lines(&st.slot).iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
             respond(socket, "200 OK", "text/plain; charset=utf-8", "", text.as_bytes()).await
@@ -491,10 +497,14 @@ fn page(s: &Settings, notice: Notice, slot: &str) -> String {
     h.push_str(&format!(
         "<label>Aggiornamento ogni (secondi, 20-600)</label><input name=REFRESH_SECS type=number min=20 max=600 value='{}'>\
          <label>Passaggi per palina (1-8)</label><input name=MAX_DEPARTURES type=number min=1 max=8 value='{}'>\
-         <label>Minuti mancanti lampeggianti da (0-30, 0 = mai)</label><input name=BLINK_MINS type=number min=0 max=30 value='{}'>",
+         <label>Minuti mancanti lampeggianti da (0-30, 0 = mai)</label><input name=BLINK_MINS type=number min=0 max=30 value='{}'>\
+         <label>Fascia a luminosità ridotta (es. 21:00-07:00, vuoto = mai)</label><input name=NIGHT_HOURS value='{}'>\
+         <label>Luminosità in quella fascia (%, 0-100)</label><input name=NIGHT_BRIGHTNESS type=number min=0 max=100 value='{}'>",
         get("REFRESH_SECS"),
         get("MAX_DEPARTURES"),
-        get("BLINK_MINS")
+        get("BLINK_MINS"),
+        get("NIGHT_HOURS"),
+        get("NIGHT_BRIGHTNESS")
     ));
     h.push_str("<h2>Wi-Fi</h2><small>Cambiando le reti la scheda si riavvia. Password vuota = invariata.</small>");
     for (n, ssid, pw) in [("Rete", "WIFI_SSID", "WIFI_PASSWORD"), ("Rete di riserva", "WIFI_SSID2", "WIFI_PASSWORD2")] {

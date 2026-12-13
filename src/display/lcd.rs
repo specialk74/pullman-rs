@@ -14,7 +14,16 @@ use embedded_graphics::{
     text::{Alignment, Baseline, Text, TextStyleBuilder},
 };
 use embedded_hal_bus::spi::ExclusiveDevice;
-use esp_hal::{Blocking, delay::Delay, gpio::Output, spi::master::Spi};
+use esp_hal::{
+    Blocking,
+    delay::Delay,
+    gpio::Output,
+    ledc::{
+        LowSpeed,
+        channel::{Channel, ChannelIFace},
+    },
+    spi::master::Spi,
+};
 use mipidsi::{NoResetPin, interface::SpiInterface, models::ST7789};
 use profont::{PROFONT_18_POINT, PROFONT_24_POINT};
 
@@ -35,12 +44,29 @@ const ROW_H: i32 = 32; // 6 righe da 16x29 (profont 24 punti)
 const FOOTER_Y: i32 = 226;
 
 #[embassy_executor::task]
-pub async fn display_task(lcd: Lcd, backlight: Output<'static>) {
-    super::run(LcdRenderer(lcd, backlight)).await
+pub async fn display_task(lcd: Lcd, backlight: Backlight) {
+    super::run(LcdRenderer { lcd, backlight, level: 100, dark: false }).await
 }
 
+/// Retroilluminazione in PWM (LEDC), per regolarne la luminosità.
+pub type Backlight = Channel<'static, LowSpeed>;
+
 /// Display e retroilluminazione.
-struct LcdRenderer(Lcd, Output<'static>);
+struct LcdRenderer {
+    lcd: Lcd,
+    backlight: Backlight,
+    /// Luminosità in percentuale quando lo schermo è acceso.
+    level: u8,
+    /// Schermo spento (fuori orario).
+    dark: bool,
+}
+
+impl LcdRenderer {
+    fn light(&mut self) {
+        self.dark = false;
+        let _ = self.backlight.set_duty(self.level);
+    }
+}
 
 fn rgb(r: u8, g: u8, b: u8) -> Rgb565 {
     Rgb888::new(r, g, b).into()
@@ -73,13 +99,13 @@ impl LcdRenderer {
     fn text(&mut self, s: &str, x: i32, y: i32, font: &'static MonoFont<'static>, color: Rgb565, align: Alignment) {
         let style = MonoTextStyle::new(font, color);
         let ts = TextStyleBuilder::new().alignment(align).baseline(Baseline::Top).build();
-        let _ = Text::with_text_style(s, Point::new(x, y), style, ts).draw(&mut self.0);
+        let _ = Text::with_text_style(s, Point::new(x, y), style, ts).draw(&mut self.lcd);
     }
 
     fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb565) {
         let _ = Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32))
             .into_styled(PrimitiveStyle::with_fill(color))
-            .draw(&mut self.0);
+            .draw(&mut self.lcd);
     }
 
     fn header(&mut self, title: &str, right: &str) {
@@ -160,6 +186,13 @@ impl LcdRenderer {
 }
 
 impl Renderer for LcdRenderer {
+    fn brightness(&mut self, pct: u8) {
+        self.level = pct;
+        if !self.dark {
+            let _ = self.backlight.set_duty(pct);
+        }
+    }
+
     /// Più paline nella stessa pagina se i loro passaggi ci stanno (es. 2 paline da 2
     /// passaggi, 3 da 1); altrimenti una per pagina, con fino a [`MAX_ROWS`] passaggi.
     fn boards_per_page(&self, boards: &[Board]) -> usize {
@@ -182,13 +215,14 @@ impl Renderer for LcdRenderer {
     }
 
     fn off(&mut self) {
-        let _ = self.0.clear(Rgb565::BLACK);
-        self.1.set_low();
+        let _ = self.lcd.clear(Rgb565::BLACK);
+        self.dark = true;
+        let _ = self.backlight.set_duty(0);
     }
 
     fn message(&mut self, title: &str, lines: &[String], error: bool) {
-        self.1.set_high();
-        let _ = self.0.clear(Rgb565::BLACK);
+        self.light();
+        let _ = self.lcd.clear(Rgb565::BLACK);
         self.header(title, "");
         let color = if error { error_fg() } else { Rgb565::WHITE };
         let mut y = HEADER_H + 14;
@@ -205,7 +239,7 @@ impl Renderer for LcdRenderer {
     }
 
     fn board(&mut self, p: &BoardPage<'_>) {
-        self.1.set_high();
+        self.light();
         let clock = p
             .now
             .map(|n| {

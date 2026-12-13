@@ -1,13 +1,16 @@
 //! Stato della scheda per la pagina web e `/status`: Wi-Fi e segnale, da quanto è accesa,
 //! ultimo aggiornamento riuscito e ultimo errore.
 
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 use core::cell::RefCell;
 
 use critical_section::Mutex;
 use embassy_time::Instant;
 
-use crate::timeutil;
+use crate::{
+    gtt::{Board, title_case},
+    timeutil,
+};
 
 #[derive(Clone, Default)]
 pub struct Status {
@@ -89,7 +92,7 @@ pub fn ago(at: Instant, unix: Option<i64>) -> String {
 }
 
 /// Righe `chiave: valore` dello stato (anche per `/status`).
-pub fn lines() -> alloc::vec::Vec<(&'static str, String)> {
+pub fn lines() -> Vec<(&'static str, String)> {
     let s = get();
     let mut out = alloc::vec![("Acceso da", duration(Instant::now().as_secs()))];
     out.push((
@@ -108,5 +111,66 @@ pub fn lines() -> alloc::vec::Vec<(&'static str, String)> {
         "Ultimo errore",
         s.last_error.map(|(at, e)| format!("{e} ({} fa)", duration(at.elapsed().as_secs()))).unwrap_or_else(|| "nessuno".into()),
     ));
+    out
+}
+
+/// Ultimi passaggi ricevuti, con l'ora (Unix UTC, istante locale) per ricalcolare i
+/// minuti a ogni richiesta; `None` fuori orario.
+type Snapshot = (Vec<Board>, Option<(i64, Instant)>);
+static BOARDS: Mutex<RefCell<Option<Snapshot>>> = Mutex::new(RefCell::new(None));
+
+pub fn set_boards(boards: &[Board], clock: Option<(i64, Instant)>) {
+    critical_section::with(|cs| *BOARDS.borrow_ref_mut(cs) = Some((boards.to_vec(), clock)));
+}
+
+/// Fuori orario: nessun passaggio da mostrare.
+pub fn clear_boards() {
+    critical_section::with(|cs| *BOARDS.borrow_ref_mut(cs) = None);
+}
+
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// Passaggi in JSON, per Home Assistant e simili (`GET /departures.json`):
+///
+/// ```json
+/// {"active":true,"updated_secs_ago":12,"stops":[{"stop":"903","unknown":false,
+///   "departures":[{"line":"35","destination":"Piazza Castello","time":"18:45",
+///   "minutes":3,"realtime":true}]}]}
+/// ```
+///
+/// `active` è falso fuori orario (`stops` vuoto); `minutes` è negativo per un passaggio
+/// appena avvenuto, `null` se l'ora non è nota.
+pub fn departures_json() -> String {
+    let snapshot = critical_section::with(|cs| BOARDS.borrow_ref(cs).clone());
+    let s = get();
+    let updated = s.last_ok.map(|(at, _)| format!("{}", at.elapsed().as_secs())).unwrap_or_else(|| "null".into());
+    let Some((boards, clock)) = snapshot else {
+        return format!("{{\"active\":false,\"updated_secs_ago\":{updated},\"stops\":[]}}");
+    };
+    let now = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
+    let mut out = format!("{{\"active\":true,\"updated_secs_ago\":{updated},\"stops\":[");
+    for (i, b) in boards.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{{\"stop\":{},\"unknown\":{},\"departures\":[", json_str(&b.code), b.unknown));
+        for (j, d) in b.departures.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let (h, m) = timeutil::local_hm(d.unix);
+            let minutes = now.map(|n| format!("{}", (d.unix - n).div_euclid(60))).unwrap_or_else(|| "null".into());
+            out.push_str(&format!(
+                "{{\"line\":{},\"destination\":{},\"time\":\"{h:02}:{m:02}\",\"minutes\":{minutes},\"realtime\":{}}}",
+                json_str(&d.line),
+                json_str(&title_case(&d.headsign)),
+                d.realtime
+            ));
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
     out
 }

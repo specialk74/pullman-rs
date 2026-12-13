@@ -24,6 +24,10 @@ pub struct Config {
     pub max_departures: u8,
     /// Minuti all'arrivo da cui i minuti mancanti lampeggiano (0 = mai).
     pub blink_mins: u8,
+    /// Fascia oraria a luminosità ridotta (`None` = mai).
+    pub night: Option<Schedule>,
+    /// Luminosità del display in quella fascia, in percentuale.
+    pub night_brightness: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +64,8 @@ pub fn compiled_settings() -> Settings {
         ("REFRESH_SECS", env!("CFG_REFRESH_SECS")),
         ("MAX_DEPARTURES", env!("CFG_MAX_DEPARTURES")),
         ("BLINK_MINS", env!("CFG_BLINK_MINS")),
+        ("NIGHT_HOURS", env!("CFG_NIGHT_HOURS")),
+        ("NIGHT_BRIGHTNESS", env!("CFG_NIGHT_BRIGHTNESS")),
     ];
     values.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
@@ -81,6 +87,10 @@ impl Config {
             refresh_secs: get("REFRESH_SECS").parse().unwrap_or(30),
             max_departures: get("MAX_DEPARTURES").parse::<u8>().unwrap_or(6).clamp(1, MAX_ROWS),
             blink_mins: get("BLINK_MINS").parse().unwrap_or(5),
+            night: Some(get("NIGHT_HOURS").trim())
+                .filter(|v| !v.is_empty())
+                .and_then(|v| Schedule::parse(v).ok()),
+            night_brightness: get("NIGHT_BRIGHTNESS").parse().unwrap_or(20),
         }
     }
 }

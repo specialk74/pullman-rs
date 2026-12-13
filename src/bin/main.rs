@@ -110,8 +110,34 @@ async fn main(spawner: Spawner) -> ! {
             options::{ColorInversion, Orientation, Rotation},
         };
 
-        // Retroilluminazione: la gestisce il task del display (spenta fuori orario).
-        let backlight = Output::new(p.GPIO1, Level::High, OutputConfig::default());
+        // Retroilluminazione in PWM (LEDC, 5 kHz come la demo Waveshare): la gestisce il task
+        // del display (luminosità ridotta in fascia notturna, spenta fuori orario).
+        let backlight = {
+            use esp_hal::{
+                gpio::DriveMode,
+                ledc::{
+                    LSGlobalClkSource,
+                    Ledc,
+                    LowSpeed,
+                    channel::{self, ChannelIFace},
+                    timer::{self, TimerIFace},
+                },
+            };
+            let mut ledc = Ledc::new(p.LEDC);
+            ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
+            let bl_timer = mk_static!(timer::Timer<'static, LowSpeed>, ledc.timer::<LowSpeed>(timer::Number::Timer0));
+            bl_timer
+                .configure(timer::config::Config {
+                    duty: timer::config::Duty::Duty10Bit,
+                    clock_source: timer::LSClockSource::APBClk,
+                    frequency: Rate::from_khz(5),
+                })
+                .unwrap();
+            let mut ch = ledc.channel::<LowSpeed>(channel::Number::Channel0, p.GPIO1);
+            ch.configure(channel::config::Config { timer: bl_timer, duty_pct: 100, drive_mode: DriveMode::PushPull })
+                .unwrap();
+            ch
+        };
         let spi = Spi::new(
             p.SPI2,
             SpiConfig::default().with_frequency(Rate::from_mhz(40)).with_mode(Mode::_0),
@@ -235,6 +261,19 @@ async fn main(spawner: Spawner) -> ! {
         let button = Input::new(pin, InputConfig::default().with_pull(Pull::Up));
         spawner.spawn(button_task(button, stack).unwrap());
     }
+    // --- Touch (solo S3): tocco = pagina successiva, pressione lunga = IP e versione ---
+    #[cfg(feature = "esp32s3")]
+    {
+        use esp_hal::{
+            i2c::master::{Config as I2cConfig, I2c},
+            time::Rate,
+        };
+        let i2c = I2c::new(p.I2C0, I2cConfig::default().with_frequency(Rate::from_khz(400)))
+            .unwrap()
+            .with_sda(p.GPIO48)
+            .with_scl(p.GPIO47);
+        spawner.spawn(touch_task(i2c, stack).unwrap());
+    }
 
     // --- Aggiornamento periodico dei passaggi ---
     let ssids = cfg.networks.iter().map(|(s, _)| format!("\"{s}\"")).collect::<Vec<_>>().join(" o ");
@@ -310,6 +349,15 @@ async fn main(spawner: Spawner) -> ! {
         // Paline nella loro fascia oraria; se l'ora non è nota, tutte (la prima risposta
         // GTT la fornisce e al giro dopo si filtra).
         let now = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
+        // Luminosità ridotta nella fascia notturna (NIGHT_HOURS).
+        let night = match (&cfg.night, now) {
+            (Some(sch), Some(n)) => {
+                let (wd, min) = timeutil::local_weekday_minute(n);
+                sch.is_active(wd, min)
+            }
+            _ => false,
+        };
+        display::set_brightness(if night { cfg.night_brightness } else { 100 });
         let active: Vec<usize> = (0..cfg.stops.len())
             .filter(|&i| {
                 now.is_none_or(|n| {
@@ -326,6 +374,7 @@ async fn main(spawner: Spawner) -> ! {
             }
             if active.is_empty() {
                 println!("Fuori orario: nessuna richiesta a GTT, display spento");
+                status::clear_boards();
                 display::show(Screen::Off);
             }
             prev_active = Some(active.clone());
@@ -377,6 +426,7 @@ async fn main(spawner: Spawner) -> ! {
                         log_boards(&boards, clock.map(|(t, _)| t));
                         let updated = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
                         status::gtt_ok(updated);
+                        status::set_boards(&boards, clock);
                         show_boards(&boards, clock, updated, None);
                         last = Some((boards, updated));
                         new_cfg = pause(refresh).await;
@@ -412,26 +462,74 @@ async fn pause(d: Duration) -> Option<Config> {
     }
 }
 
-/// Tasto BOOT: mostra per 10 secondi l'indirizzo IP della scheda (e della pagina web) e la
-/// versione del firmware.
+/// Mostra per 10 secondi l'indirizzo IP della scheda (e della pagina web) e la versione del
+/// firmware.
+fn show_info(stack: embassy_net::Stack<'static>) {
+    let fw = format!("FW {}", config::VERSION);
+    match stack.config_v4() {
+        Some(c) => {
+            let ip = format!("{}", c.address.address());
+            println!("Indirizzo IP: {ip} (pagina web http://{ip})");
+            display::show_overlay("Indirizzo IP", &[&ip, &fw], Duration::from_secs(10));
+        }
+        None => display::show_overlay("Indirizzo IP", &["Wi-Fi non", "connesso", &fw], Duration::from_secs(10)),
+    }
+}
+
+/// Tasto BOOT: indirizzo IP e versione ([`show_info`]).
 #[embassy_executor::task]
 async fn button_task(button: esp_hal::gpio::Input<'static>, stack: embassy_net::Stack<'static>) {
     loop {
         if button.is_low() {
-            let fw = format!("FW {}", config::VERSION);
-            match stack.config_v4() {
-                Some(c) => {
-                    let ip = format!("{}", c.address.address());
-                    println!("Indirizzo IP: {ip} (pagina web http://{ip})");
-                    display::show_overlay("Indirizzo IP", &[&ip, &fw], Duration::from_secs(10));
-                }
-                None => display::show_overlay("Indirizzo IP", &["Wi-Fi non", "connesso", &fw], Duration::from_secs(10)),
-            }
+            show_info(stack);
             while button.is_low() {
                 Timer::after(Duration::from_millis(50)).await;
             }
         }
         Timer::after(Duration::from_millis(50)).await;
+    }
+}
+
+/// Touch del display (CST816D su I2C, indirizzo 0x15): un tocco passa alla pagina
+/// successiva (o chiude il messaggio con l'IP), una pressione lunga mostra IP e versione.
+#[cfg(feature = "esp32s3")]
+#[embassy_executor::task]
+async fn touch_task(mut i2c: esp_hal::i2c::master::I2c<'static, esp_hal::Blocking>, stack: embassy_net::Stack<'static>) {
+    const ADDR: u8 = 0x15;
+    const FINGERS: u8 = 0x02; // numero di dita sul display
+    const LONG_PRESS: Duration = Duration::from_millis(800);
+
+    let mut id = [0u8];
+    match i2c.write_read(ADDR, &[0xA7], &mut id) {
+        Ok(()) => println!("Touch CST816 trovato (id {:02X})", id[0]),
+        Err(e) => println!("Touch non trovato ({e:?}): continuo senza"),
+    }
+    // Niente sospensione automatica: altrimenti a riposo non risponde sull'I2C.
+    let _ = i2c.write(ADDR, &[0xFE, 0x01]);
+
+    let mut pressed: Option<Instant> = None;
+    let mut long_done = false;
+    loop {
+        let mut n = [0u8];
+        let down = i2c.write_read(ADDR, &[FINGERS], &mut n).is_ok() && n[0] > 0;
+        match (down, pressed) {
+            (true, None) => {
+                pressed = Some(Instant::now());
+                long_done = false;
+            }
+            (true, Some(at)) if !long_done && at.elapsed() >= LONG_PRESS => {
+                show_info(stack);
+                long_done = true;
+            }
+            (false, Some(_)) => {
+                if !long_done {
+                    display::next_page();
+                }
+                pressed = None;
+            }
+            _ => {}
+        }
+        Timer::after(Duration::from_millis(40)).await;
     }
 }
 

@@ -31,7 +31,14 @@ pub const KEYS: &[(&str, &str)] = &[
     ("REFRESH_SECS", "30"),
     ("MAX_DEPARTURES", "6"),
     ("BLINK_MINS", "5"),
+    ("NIGHT_HOURS", ""),
+    ("NIGHT_BRIGHTNESS", "20"),
 ];
+
+/// Le prime chiavi di [`KEYS`], quelle della prima versione: entrano sempre nell'impronta
+/// ([`fingerprint`]). Quelle aggiunte dopo solo se diverse dal default, così l'impronta di
+/// un `device.env` già salvato non cambia aggiornando il firmware.
+const FINGERPRINT_BASE_KEYS: usize = 13;
 
 /// Chiavi delle reti Wi-Fi: non finiscono nei backup e non vengono caricate da un backup.
 pub const WIFI_KEYS: &[&str] = &["WIFI_SSID", "WIFI_PASSWORD", "WIFI_SSID2", "WIFI_PASSWORD2"];
@@ -112,6 +119,11 @@ pub fn validate(s: &Settings) -> Result<(), String> {
     num("REFRESH_SECS", 20..=600)?;
     num("MAX_DEPARTURES", 1..=8)?;
     num("BLINK_MINS", 0..=30)?;
+    num("NIGHT_BRIGHTNESS", 0..=100)?;
+    let night = get(s, "NIGHT_HOURS").trim();
+    if !night.is_empty() {
+        Schedule::parse(night).map_err(|e| format!("NIGHT_HOURS: {e}"))?;
+    }
     Ok(())
 }
 
@@ -157,8 +169,17 @@ pub fn to_text(s: &Settings, wifi: bool) -> String {
 
 /// Impronta (FNV-1a) delle impostazioni: serve a capire se `device.env` è cambiato.
 pub fn fingerprint(s: &Settings) -> u32 {
-    to_text(s, true)
-        .bytes()
+    let mut text = String::new();
+    for (i, (k, default)) in KEYS.iter().enumerate() {
+        let v = get(s, k);
+        if i < FINGERPRINT_BASE_KEYS || v != *default {
+            text.push_str(k);
+            text.push('=');
+            text.push_str(v);
+            text.push('\n');
+        }
+    }
+    text.bytes()
         .fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 

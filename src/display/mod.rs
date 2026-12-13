@@ -26,6 +26,13 @@ const PAGE_SECS: u64 = 10;
 /// Con questi minuti (o meno) all'arrivo i minuti mancanti lampeggiano; 0 = mai.
 static BLINK_MINS: AtomicU8 = AtomicU8::new(5);
 
+/// Luminosità del display in percentuale (fascia notturna, vedi `NIGHT_HOURS`).
+static BRIGHTNESS: AtomicU8 = AtomicU8::new(100);
+
+pub fn set_brightness(pct: u8) {
+    BRIGHTNESS.store(pct.min(100), Ordering::Relaxed);
+}
+
 pub fn set_blink_mins(mins: u8) {
     BLINK_MINS.store(mins, Ordering::Relaxed);
 }
@@ -62,6 +69,14 @@ pub fn show_overlay(title: &str, lines: &[&str], duration: Duration) {
     OVERLAY.signal((title.to_string(), lines.iter().map(|l| l.to_string()).collect(), duration));
 }
 
+/// Richiesta di passare subito alla pagina successiva (tocco sul display dell'S3).
+static NEXT_PAGE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Pagina successiva; se c'è un messaggio temporaneo (es. indirizzo IP), lo chiude.
+pub fn next_page() {
+    NEXT_PAGE.signal(());
+}
+
 pub fn show(screen: Screen) {
     SCREEN.signal(screen);
 }
@@ -93,6 +108,9 @@ pub(crate) trait Renderer {
     fn off(&mut self);
     fn message(&mut self, title: &str, lines: &[String], error: bool);
     fn board(&mut self, page: &BoardPage<'_>);
+    /// Luminosità in percentuale; vale anche per i disegni successivi (non riaccende uno
+    /// schermo spento).
+    fn brightness(&mut self, pct: u8);
     /// Quante paline stanno in una pagina, visti i loro passaggi.
     fn boards_per_page(&self, _boards: &[Board]) -> usize {
         1
@@ -119,8 +137,14 @@ pub(crate) async fn run(mut r: impl Renderer) -> ! {
     let mut last_key: Option<(usize, i64)> = None;
     let mut last_blink_off = false;
     let mut overlay_until: Option<Instant> = None;
+    let mut brightness: Option<u8> = None;
 
     loop {
+        let wanted = BRIGHTNESS.load(Ordering::Relaxed);
+        if brightness != Some(wanted) {
+            r.brightness(wanted);
+            brightness = Some(wanted);
+        }
         match select3(SCREEN.wait(), OVERLAY.wait(), Timer::after(Duration::from_millis(BLINK_MS / 2))).await {
             Either3::First(new) => {
             let keep_page = matches!((&screen, &new), (Some(Screen::Boards { boards: a, .. }), Screen::Boards { boards: b, .. }) if a.len() == b.len());
@@ -138,12 +162,15 @@ pub(crate) async fn run(mut r: impl Renderer) -> ! {
             Either3::Third(()) => {}
         }
 
+        // Tocco: pagina successiva, oppure chiude il messaggio temporaneo.
+        let mut next = NEXT_PAGE.try_take().is_some();
         if let Some(until) = overlay_until {
-            if Instant::now() < until {
+            if Instant::now() < until && !next {
                 continue;
             }
             overlay_until = None;
             last_key = None; // torna la schermata di prima
+            next = false;
         }
 
         match &screen {
@@ -164,7 +191,7 @@ pub(crate) async fn run(mut r: impl Renderer) -> ! {
                 let per_page = r.boards_per_page(boards).max(1);
                 let pages = boards.len().div_ceil(per_page).max(1);
                 page %= pages;
-                if pages > 1 && page_started.elapsed() >= Duration::from_secs(PAGE_SECS) {
+                if pages > 1 && (next || page_started.elapsed() >= Duration::from_secs(PAGE_SECS)) {
                     page = (page + 1) % pages;
                     page_started = Instant::now();
                 }

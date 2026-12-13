@@ -32,9 +32,11 @@ compilazione. Per un altro file: `DEVICE_ENV=altro.env cargo c3`.
 
 ## Pagina web
 
-Con la scheda collegata al Wi-Fi, premi **BOOT**: per 10 secondi il display mostra
+Con la scheda collegata al Wi-Fi, premi **BOOT** (sull'S3 anche: tieni premuto il display
+per un secondo): per 10 secondi il display mostra
 l'indirizzo IP. Aprilo nel browser (es. `http://192.168.1.96`) per cambiare paline, linee,
-orari, aggiornamento, passaggi per palina, soglia del lampeggio e reti Wi-Fi.
+orari, aggiornamento, passaggi per palina, soglia del lampeggio, luminosità notturna e
+reti Wi-Fi.
 
 - **Stato** (in cima alla pagina, e in testo su `http://<ip>/status`): versione e slot
   del firmware, da quanto è accesa, rete Wi-Fi col segnale in dBm (ottimo / buono /
@@ -181,6 +183,43 @@ release successiva.
   a 6 passaggi.
 
 Se le paline non stanno tutte in una pagina, le pagine ruotano ogni 10 secondi.
+
+- **Luminosità notturna:** nella fascia `NIGHT_HOURS` (es. `21:00-07:00`, stesso formato
+  degli orari delle paline; vuoto = mai) il display scende a `NIGHT_BRIGHTNESS` % (S3:
+  retroilluminazione in PWM; C3: contrasto dell'OLED). Si imposta anche dalla pagina web.
+- **Touch (S3):** un tocco passa alla pagina successiva (o chiude il messaggio con l'IP);
+  tenendo premuto un secondo compaiono indirizzo IP e versione, come col tasto BOOT.
+
+## Home Assistant
+
+`http://<ip>/departures.json` dà i passaggi in JSON, con i minuti ricalcolati a ogni
+richiesta:
+
+```json
+{"active":true,"updated_secs_ago":12,"stops":[{"stop":"903","unknown":false,
+ "departures":[{"line":"35","destination":"Piazza Castello","time":"18:45",
+ "minutes":3,"realtime":true}]}]}
+```
+
+`active` è `false` fuori orario (nessuna palina attiva, `stops` vuoto); `minutes` è
+`null` se l'ora non è ancora nota. Esempio di sensore in `configuration.yaml`:
+
+```yaml
+rest:
+  - resource: http://192.168.1.50/departures.json
+    scan_interval: 30
+    sensor:
+      - name: "Bus 903 prossimo"
+        unit_of_measurement: "min"
+        value_template: >
+          {% set s = value_json.stops | selectattr('stop', 'eq', '903') | list %}
+          {{ s[0].departures[0].minutes if s and s[0].departures else none }}
+        json_attributes_path: "$.stops[0]"
+        json_attributes: [departures]
+```
+
+Da lì un'automazione può, per esempio, avvisare sul telefono o su uno smart speaker
+quando il sensore scende sotto i 5 minuti.
 
 ## Riavvii automatici
 

@@ -69,6 +69,11 @@ impl OledRenderer {
 }
 
 impl Renderer for OledRenderer {
+    fn brightness(&mut self, pct: u8) {
+        let contrast = (pct as u16 * 255 / 100) as u8;
+        let _ = self.oled.set_brightness(Brightness::custom(if pct < 10 { 1 } else { 2 }, contrast));
+    }
+
     fn off(&mut self) {
         self.oled.clear_buffer();
         let _ = self.oled.flush();
