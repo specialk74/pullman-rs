@@ -9,6 +9,8 @@
 //!   reti Wi-Fi e password escluse
 //! - `GET /version`: `pullman <versione> <slot> <chip> <stato GTT>`, per il Raspberry Pi
 //!   (stato GTT: `ok`, `errore`, `fuori-orario` o `-` se non ancora chiesto)
+//! - `GET /status`: stato in testo (firmware, Wi-Fi e segnale, da quanto è accesa, ultimo
+//!   aggiornamento e ultimo errore), come nella pagina
 //! - `POST /ota`: corpo = immagine del firmware (vedi [`crate::ota`]); poi riavvio
 //! - `POST /rollback`: torna al firmware di prima (l'altro slot) e riavvia
 
@@ -32,6 +34,7 @@ use crate::{
     config::{self, Config},
     ota,
     settings::{self, KEYS, STOP_KEYS, Settings, WIFI_KEYS},
+    status,
     storage,
 };
 
@@ -95,21 +98,16 @@ static STATE: Mutex<CriticalSectionRawMutex, Option<WebState>> = Mutex::new(None
 const WEB_TASKS: usize = 2;
 
 /// Avvia il server web sulla porta 80.
-pub fn start(spawner: Spawner, stack: Stack<'static>, flash: FlashStorage<'static>, current: Settings, base: u32) {
-    *STATE.try_lock().expect("server web già avviato") = Some(WebState { flash, current, base, slot: "?".into() });
-    for id in 0..WEB_TASKS {
-        spawner.spawn(web_task(stack, id).unwrap());
+pub fn start(spawner: Spawner, stack: Stack<'static>, mut flash: FlashStorage<'static>, current: Settings, base: u32) {
+    let slot = ota::init(&mut flash);
+    *STATE.try_lock().expect("server web già avviato") = Some(WebState { flash, current, base, slot });
+    for _ in 0..WEB_TASKS {
+        spawner.spawn(web_task(stack).unwrap());
     }
 }
 
 #[embassy_executor::task(pool_size = WEB_TASKS)]
-async fn web_task(stack: Stack<'static>, id: usize) {
-    if id == 0 {
-        // Slot in esecuzione; un firmware appena installato si dichiara valido una volta in rete.
-        let mut guard = STATE.lock().await;
-        let st = guard.as_mut().expect("stato del server web");
-        st.slot = ota::start(&mut st.flash, stack).await;
-    }
+async fn web_task(stack: Stack<'static>) {
     let mut rx = [0u8; 2048];
     let mut tx = [0u8; 2048];
     loop {
@@ -138,12 +136,42 @@ async fn web_task(stack: Stack<'static>, id: usize) {
     }
 }
 
+/// Il firmware appena installato riceve i passaggi da GTT: resta quello attivo.
+pub async fn confirm_firmware() {
+    let mut guard = STATE.lock().await;
+    if let Some(st) = guard.as_mut() {
+        ota::confirm(&mut st.flash);
+    }
+}
+
+/// Il firmware appena installato non riesce a ricevere i passaggi: si torna a quello di
+/// prima e si riavvia. Se nell'altro slot non c'è un firmware valido, si tiene questo.
+pub async fn rollback_firmware() {
+    let mut guard = STATE.lock().await;
+    let Some(st) = guard.as_mut() else { return };
+    match ota::rollback(&mut st.flash) {
+        Ok(msg) => {
+            println!("OTA: {msg}");
+            Timer::after(Duration::from_millis(200)).await;
+            esp_hal::system::software_reset();
+        }
+        Err((_, e)) => {
+            println!("OTA: impossibile tornare al firmware di prima ({e}): tengo questo");
+            ota::confirm(&mut st.flash);
+        }
+    }
+}
+
 /// Risponde a una richiesta; `true` se poi la scheda deve riavviarsi.
 async fn handle(socket: &mut TcpSocket<'_>, req: Request, st: &mut WebState) -> bool {
     let mut reboot = false;
     let path = req.path.split('?').next().unwrap_or("");
     let _ = match (req.method.as_str(), path) {
         ("GET", "/") => send_page(socket, &st.current, None, &st.slot).await,
+        ("GET", "/status") => {
+            let text: String = status_lines(&st.slot).iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
+            respond(socket, "200 OK", "text/plain; charset=utf-8", "", text.as_bytes()).await
+        }
         ("GET", "/version") => {
             let v = format!("pullman {} {} {} {}\n", config::VERSION, st.slot, ota::CHIP.0, gtt_status());
             respond(socket, "200 OK", "text/plain; charset=utf-8", "", v.as_bytes()).await
@@ -206,6 +234,22 @@ async fn handle(socket: &mut TcpSocket<'_>, req: Request, st: &mut WebState) -> 
         _ => respond(socket, "404 Not Found", "text/plain", "", b"Pagina non trovata").await,
     };
     reboot
+}
+
+/// Stato della scheda per la pagina e `/status`.
+fn status_lines(slot: &str) -> Vec<(&'static str, String)> {
+    let mut out = alloc::vec![(
+        "Firmware",
+        format!(
+            "{} ({}, slot {slot}){}",
+            config::VERSION,
+            ota::CHIP.0,
+            if ota::pending() { ", in prova fino alla prima risposta GTT" } else { "" }
+        ),
+    )];
+    out.extend(status::lines());
+    out.push(("Stato GTT", gtt_status().into()));
+    out
 }
 
 /// Controlla `candidate`; se valida e diversa dalla attuale la salva e la applica.
@@ -412,11 +456,17 @@ fn page(s: &Settings, notice: Notice, slot: &str) -> String {
         "table{width:100%;border-collapse:collapse}td,th{padding:.2rem;text-align:left;font-size:.9rem}",
         ".n{width:5.5rem}.l{width:8rem}button{font-size:1rem;padding:.5rem 1.2rem;margin-top:1rem}",
         ".ok,.err{padding:.6rem;border-radius:4px}.ok{background:#e3f4e1}.err{background:#fbe3e1}",
-        "small{color:#666}</style></head><body><h1>Pullman GTT</h1>",
+        "small{color:#666}.st td:first-child{color:#555;width:11rem}</style></head><body><h1>Pullman GTT</h1>",
     ));
     if let Some((msg, error)) = notice {
         h.push_str(&format!("<p class={}>{}</p>", if error { "err" } else { "ok" }, esc(&msg)));
     }
+
+    h.push_str("<h2>Stato</h2><table class=st>");
+    for (k, v) in status_lines(slot) {
+        h.push_str(&format!("<tr><td>{k}</td><td>{}</td></tr>", esc(&v)));
+    }
+    h.push_str("</table>");
 
     h.push_str("<form method=post action=/save><h2>Paline</h2><table><tr><th>Numero</th><th>Linee</th><th>Orari</th></tr>");
     for k in STOP_KEYS {

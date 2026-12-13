@@ -23,6 +23,7 @@ pub mod ota;
 pub mod schedule;
 pub mod settings;
 pub mod sntp;
+pub mod status;
 pub mod storage;
 pub mod web;
 pub mod timeutil;

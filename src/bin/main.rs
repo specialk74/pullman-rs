@@ -42,7 +42,9 @@ use pullman_rs::{
     gtt::{self, Board},
     https,
     settings,
+    ota,
     sntp,
+    status,
     storage,
     timeutil,
     watchdog,
@@ -65,6 +67,9 @@ const HEAP_SIZE: usize = 96 * 1024;
 /// Con una palina in orario e nessun dato da GTT per questo tempo (Wi-Fi appeso, rete
 /// persa...), la scheda si riavvia: riparte da capo con Wi-Fi, DHCP e TLS.
 const NO_DATA_REBOOT: Duration = Duration::from_secs(30 * 60);
+/// Un firmware appena installato via OTA che in questo tempo non riceve i passaggi da GTT
+/// torna da solo a quello di prima.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 macro_rules! mk_static {
     ($t:ty, $val:expr) => {{
@@ -244,9 +249,14 @@ async fn main(spawner: Spawner) -> ! {
     let mut new_cfg: Option<Config> = None;
     // Ultima risposta GTT riuscita (o ultimo giro fuori orario, quando non se ne chiedono).
     let mut last_ok = Instant::now();
+    let boot = Instant::now();
 
     loop {
         watchdog::alive();
+        if ota::pending() && boot.elapsed() > VERIFY_TIMEOUT {
+            println!("Firmware nuovo senza passaggi da GTT da {} minuti: torno a quello di prima", boot.elapsed().as_secs() / 60);
+            web::rollback_firmware().await;
+        }
         if last_ok.elapsed() > NO_DATA_REBOOT {
             println!("Nessun dato da GTT da {} minuti: riavvio", last_ok.elapsed().as_secs() / 60);
             Timer::after(Duration::from_millis(200)).await;
@@ -267,6 +277,7 @@ async fn main(spawner: Spawner) -> ! {
                 display::show_message("Pullman GTT", &[&connecting], false);
             }
             if with_timeout(Duration::from_secs(60), stack.wait_config_up()).await.is_err() {
+                status::error("Wi-Fi non connesso");
                 match &last {
                     Some((boards, updated)) => show_boards(boards, clock, *updated, Some("Wi-Fi non connesso")),
                     None if prev_active.as_ref().is_some_and(|a| a.is_empty()) => {}
@@ -322,6 +333,23 @@ async fn main(spawner: Spawner) -> ! {
 
         if active.is_empty() {
             // Fuori orario: nessuna richiesta, display spento; si ricontrolla ogni 30 s.
+            // Solo un firmware appena installato fa una richiesta di prova, per confermarsi.
+            if ota::pending() {
+                let all: Vec<&Stop> = cfg.stops.iter().collect();
+                let request = gtt::build_request(&all, cfg.max_departures);
+                match https::post_graphql(stack, tls.reference(), &request).await {
+                    Ok(resp) if gtt::parse_response(&all, cfg.max_departures, &resp.body).is_ok() => {
+                        println!("Richiesta di prova a GTT riuscita");
+                        status::gtt_ok(clock.map(|(t, at)| t + at.elapsed().as_secs() as i64));
+                        web::confirm_firmware().await;
+                    }
+                    Ok(_) => status::error("dati GTT non validi"),
+                    Err(e) => {
+                        println!("Richiesta di prova a GTT fallita: {e:?}");
+                        status::error(e.short());
+                    }
+                }
+            }
             web::set_gtt_status(web::GttStatus::OffHours);
             last_ok = Instant::now();
             new_cfg = pause(Duration::from_secs(30)).await;
@@ -343,8 +371,12 @@ async fn main(spawner: Spawner) -> ! {
                     Ok(boards) => {
                         web::set_gtt_status(web::GttStatus::Ok);
                         last_ok = Instant::now();
+                        if ota::pending() {
+                            web::confirm_firmware().await;
+                        }
                         log_boards(&boards, clock.map(|(t, _)| t));
                         let updated = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
+                        status::gtt_ok(updated);
                         show_boards(&boards, clock, updated, None);
                         last = Some((boards, updated));
                         new_cfg = pause(refresh).await;
@@ -363,6 +395,7 @@ async fn main(spawner: Spawner) -> ! {
         };
 
         web::set_gtt_status(web::GttStatus::Error);
+        status::error(error);
         match &last {
             Some((boards, updated)) => show_boards(boards, clock, *updated, Some(error)),
             None => display::show_message("Errore", &[error, "Riprovo tra poco."], true),
@@ -462,7 +495,15 @@ async fn wifi_task(mut controller: WifiController<'static>, networks: Vec<(Strin
             Ok(_) => {
                 println!("Wi-Fi collegato a \"{ssid}\"");
                 next -= 1; // se cade, si riprova prima la stessa rete
-                let _ = controller.wait_for_disconnect_async().await;
+                // Finché resta collegato, segnale aggiornato ogni 10 s per la pagina di stato.
+                loop {
+                    status::set_wifi(Some(ssid), controller.rssi().ok());
+                    match select(controller.wait_for_disconnect_async(), Timer::after(Duration::from_secs(10))).await {
+                        Either::First(_) => break,
+                        Either::Second(()) => {}
+                    }
+                }
+                status::set_wifi(None, None);
                 println!("Wi-Fi \"{ssid}\" scollegato");
             }
             Err(e) => println!("Collegamento a \"{ssid}\" non riuscito: {e:?}"),

@@ -3,12 +3,15 @@
 //! L'immagine (`espflash save-image`, non `--merge`) viene scritta nello slot non in uso
 //! (`ota_0`/`ota_1` di `partitions.csv`), riletta e controllata (magic, chip, segmenti,
 //! checksum, SHA-256 in coda) prima di attivarla e riavviare: se qualcosa non torna resta
-//! attivo il firmware di prima. Il firmware nuovo si dichiara valido appena ottiene un
-//! indirizzo IP, cioè quando può ricevere un altro aggiornamento (o un rollback).
+//! attivo il firmware di prima. Il firmware nuovo resta "in prova" finché non riceve i
+//! passaggi da GTT; se non ci riesce entro qualche minuto torna da solo a quello di prima
+//! (vedi [`init`]).
+
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::{format, string::String};
 
-use embassy_net::{Stack, tcp::TcpSocket};
+use embassy_net::tcp::TcpSocket;
 use esp_bootloader_esp_idf::{
     ota::OtaImageState,
     ota_updater::OtaUpdater,
@@ -33,30 +36,50 @@ fn e500(e: partitions::Error) -> HttpError {
     ("500 Internal Server Error", format!("{e:?}"))
 }
 
-/// Slot in esecuzione (es. "Ota0"); se il firmware è appena stato installato, lo dichiara
-/// valido una volta in rete. "nessuno" se la tabella delle partizioni non ha slot OTA.
-pub async fn start(flash: &mut FlashStorage<'_>, stack: Stack<'_>) -> String {
+/// Firmware appena installato via OTA e non ancora confermato (vedi [`init`]).
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// All'avvio: slot in esecuzione (es. "Ota0", "nessuno" se la tabella delle partizioni non
+/// ha slot OTA) e se il firmware è appena stato installato.
+///
+/// Il bootloader non torna da solo al firmware di prima (ESP-IDF lo fa solo con
+/// `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, spento di serie): un firmware nuovo resta "in
+/// prova" finché non riceve i passaggi da GTT ([`confirm`]); se non ci riesce, il ciclo
+/// principale torna al firmware di prima ([`rollback`]).
+pub fn init(flash: &mut FlashStorage<'_>) -> String {
     let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
     match OtaUpdater::new(flash, &mut pt_buf) {
         Ok(mut ota) => {
             let slot = ota.selected_partition().map(|s| format!("{s:?}")).unwrap_or_else(|_| "?".into());
             let state = ota.current_ota_state();
             println!("OTA: in esecuzione dallo slot {slot}, stato {state:?}");
-            stack.wait_config_up().await;
             if matches!(state, Ok(OtaImageState::New | OtaImageState::PendingVerify)) {
-                match ota.set_current_ota_state(OtaImageState::Valid) {
-                    Ok(()) => println!("OTA: firmware nuovo in rete, segnato come valido"),
-                    Err(e) => println!("OTA: impossibile segnare il firmware come valido: {e:?}"),
-                }
+                println!("OTA: firmware nuovo, in prova fino alla prima risposta da GTT");
+                PENDING.store(true, Ordering::Relaxed);
             }
             slot
         }
         Err(e) => {
             println!("OTA non disponibile ({e:?}): riflasha via USB (cargo c3 / cargo s3)");
-            stack.wait_config_up().await;
             "nessuno".into()
         }
     }
+}
+
+/// Firmware nuovo non ancora confermato.
+pub fn pending() -> bool {
+    PENDING.load(Ordering::Relaxed)
+}
+
+/// Il firmware nuovo funziona (ha ricevuto i passaggi da GTT): resta quello attivo.
+pub fn confirm(flash: &mut FlashStorage<'_>) {
+    let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
+    let result = OtaUpdater::new(flash, &mut pt_buf).and_then(|mut ota| ota.set_current_ota_state(OtaImageState::Valid));
+    match result {
+        Ok(()) => println!("OTA: firmware nuovo confermato"),
+        Err(e) => println!("OTA: impossibile confermare il firmware: {e:?}"),
+    }
+    PENDING.store(false, Ordering::Relaxed);
 }
 
 /// Riceve `total` byte di immagine (i primi sono `already`, arrivati con l'intestazione

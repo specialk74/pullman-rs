@@ -36,6 +36,10 @@ Con la scheda collegata al Wi-Fi, premi **BOOT**: per 10 secondi il display most
 l'indirizzo IP. Aprilo nel browser (es. `http://192.168.1.96`) per cambiare paline, linee,
 orari, aggiornamento, passaggi per palina, soglia del lampeggio e reti Wi-Fi.
 
+- **Stato** (in cima alla pagina, e in testo su `http://<ip>/status`): versione e slot
+  del firmware, da quanto è accesa, rete Wi-Fi col segnale in dBm (ottimo / buono /
+  debole / pessimo: utile per trovare la posizione migliore), ultimo aggiornamento
+  riuscito, ultimo errore, stato GTT.
 - **Salva:** controlla i valori (stesse regole di `device.env`), li salva in flash e li
   applica subito. Se cambiano le reti Wi-Fi la scheda si riavvia. Password vuota = invariata.
 - **Scarica la configurazione:** file `pullman-config.env` nello stesso formato di
@@ -79,6 +83,9 @@ Stesso sistema dei sensori di cronotermo:
    Installazione: vedi l'intestazione di `tools/update-pullman.sh`. Log: `~/pullman/update.log`.
 3. La scheda scrive l'immagine nello slot libero (`ota_0`/`ota_1` di `partitions.csv`), la
    controlla (chip, segmenti, checksum, SHA-256) e solo allora la attiva e si riavvia.
+4. Il firmware nuovo resta **in prova** finché non riceve i passaggi da GTT (fuori orario
+   fa una sola richiesta di prova, senza mostrarla). Se in 10 minuti non ci riesce, torna
+   da solo al firmware di prima, anche se il Pi non c'è.
 
 Il firmware generico usa la configurazione salvata nella flash: ogni firmware compilato
 con `device.env` (USB) la salva lì all'avvio. Quindi il **primo** firmware va flashato via
