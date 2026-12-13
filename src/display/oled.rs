@@ -2,9 +2,12 @@
 //!
 //! Font 7x13 grassetto: 10 caratteri x 3 righe. Riga 1: numero di palina e ora; righe 2-3: un passaggio per riga,
 //! `linea  minuti` (l'orario solo se mancano più di 99 minuti), con `~` davanti ai minuti
-//! se l'orario è solo programmato.
+//! se l'orario è solo programmato. I messaggi (avvio, errori, indirizzo IP) usano il font 5x8:
+//! 14 caratteri x 5 righe.
 
 use alloc::{format, string::String};
+
+use embedded_graphics::mono_font::{MonoFont, iso_8859_1::FONT_5X8};
 
 use embedded_graphics::{
     mono_font::{MonoTextStyle, iso_8859_1::FONT_7X13_BOLD},
@@ -20,9 +23,12 @@ use crate::timeutil;
 
 pub type Oled = Ssd1306<I2CInterface<I2c<'static, Blocking>>, DisplaySize72x40, BufferedGraphicsMode<DisplaySize72x40>>;
 
+/// Font grande del tabellone: 10 caratteri x 3 righe.
 const COLS: usize = 10;
-const ROW_H: i32 = 13;
 const ROWS: usize = 3;
+/// Font piccolo dei messaggi: 14 caratteri x 5 righe.
+const MSG_COLS: usize = 14;
+const MSG_ROWS: usize = 5;
 
 /// Prepara il display; `None` se non risponde (il firmware funziona lo stesso, col log seriale).
 pub fn init(i2c: I2c<'static, Blocking>) -> Option<Oled> {
@@ -44,14 +50,19 @@ struct OledRenderer {
 
 impl OledRenderer {
     fn rows(&mut self, rows: &[String]) {
+        self.draw(rows, &FONT_7X13_BOLD, COLS, ROWS);
+    }
+
+    fn draw(&mut self, rows: &[String], font: &MonoFont<'_>, cols: usize, max_rows: usize) {
         if self.dark {
             let _ = self.oled.set_display_on(true);
             self.dark = false;
         }
         self.oled.clear_buffer();
-        let style = MonoTextStyle::new(&FONT_7X13_BOLD, BinaryColor::On);
-        for (i, row) in rows.iter().take(ROWS).enumerate() {
-            let _ = Text::with_baseline(&fit(row, COLS), Point::new(0, i as i32 * ROW_H), style, Baseline::Top).draw(&mut self.oled);
+        let style = MonoTextStyle::new(font, BinaryColor::On);
+        let row_h = font.character_size.height as i32;
+        for (i, row) in rows.iter().take(max_rows).enumerate() {
+            let _ = Text::with_baseline(&fit(row, cols), Point::new(0, i as i32 * row_h), style, Baseline::Top).draw(&mut self.oled);
         }
         let _ = self.oled.flush();
     }
@@ -68,9 +79,9 @@ impl Renderer for OledRenderer {
     fn message(&mut self, title: &str, lines: &[String], error: bool) {
         let mut rows = alloc::vec![if error { format!("! {title}") } else { String::from(title) }];
         for line in lines {
-            rows.extend(wrap(line, COLS));
+            rows.extend(wrap(line, MSG_COLS));
         }
-        self.rows(&rows);
+        self.draw(&rows, &FONT_5X8, MSG_COLS, MSG_ROWS);
     }
 
     fn board(&mut self, p: &BoardPage<'_>) {

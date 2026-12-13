@@ -1,12 +1,16 @@
-//! Configurazione del tabellone, letta da `device.env` in compilazione (vedi `build.rs`,
-//! che controlla anche i valori: qui arrivano già validi).
+//! Configurazione del tabellone. All'avvio è quella di `device.env` (letta in compilazione
+//! da `build.rs`) oppure quella salvata dalla pagina web; in entrambi i casi i valori sono
+//! già stati controllati da [`crate::settings::validate`].
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
-use crate::schedule::Schedule;
+use crate::{
+    schedule::Schedule,
+    settings::{self, Settings},
+};
 
 /// Righe (passaggi) che stanno sul display per ogni palina.
 pub const MAX_ROWS: u8 = 8;
@@ -18,6 +22,8 @@ pub struct Config {
     pub stops: Vec<Stop>,
     pub refresh_secs: u32,
     pub max_departures: u8,
+    /// Minuti all'arrivo da cui i minuti mancanti lampeggiano (0 = mai).
+    pub blink_mins: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,35 +36,43 @@ pub struct Stop {
     pub schedule: Schedule,
 }
 
+/// Le impostazioni di `device.env`, compilate nel firmware.
+pub fn compiled_settings() -> Settings {
+    let values = [
+        ("WIFI_SSID", env!("CFG_WIFI_SSID")),
+        ("WIFI_PASSWORD", env!("CFG_WIFI_PASSWORD")),
+        ("WIFI_SSID2", env!("CFG_WIFI_SSID2")),
+        ("WIFI_PASSWORD2", env!("CFG_WIFI_PASSWORD2")),
+        ("STOP1", env!("CFG_STOP1")),
+        ("STOP2", env!("CFG_STOP2")),
+        ("STOP3", env!("CFG_STOP3")),
+        ("STOP4", env!("CFG_STOP4")),
+        ("STOP5", env!("CFG_STOP5")),
+        ("STOP6", env!("CFG_STOP6")),
+        ("REFRESH_SECS", env!("CFG_REFRESH_SECS")),
+        ("MAX_DEPARTURES", env!("CFG_MAX_DEPARTURES")),
+        ("BLINK_MINS", env!("CFG_BLINK_MINS")),
+    ];
+    values.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
 impl Config {
-    /// Quella compilata da device.env.
-    pub fn compiled() -> Self {
+    /// Da impostazioni già controllate.
+    pub fn from_settings(s: &Settings) -> Self {
+        let s = settings::with_defaults(s.clone());
+        let get = |k: &str| s.get(k).map(String::as_str).unwrap_or("");
         let mut networks = Vec::new();
-        for (ssid, password) in [
-            (env!("CFG_WIFI_SSID"), env!("CFG_WIFI_PASSWORD")),
-            (env!("CFG_WIFI_SSID2"), env!("CFG_WIFI_PASSWORD2")),
-        ] {
-            if !ssid.is_empty() {
-                networks.push((ssid.to_string(), password.to_string()));
+        for (ssid, password) in [("WIFI_SSID", "WIFI_PASSWORD"), ("WIFI_SSID2", "WIFI_PASSWORD2")] {
+            if !get(ssid).is_empty() {
+                networks.push((get(ssid).to_string(), get(password).to_string()));
             }
         }
-        let stops = [
-            env!("CFG_STOP1"),
-            env!("CFG_STOP2"),
-            env!("CFG_STOP3"),
-            env!("CFG_STOP4"),
-            env!("CFG_STOP5"),
-            env!("CFG_STOP6"),
-        ]
-        .into_iter()
-        .filter_map(Stop::parse)
-        .collect();
-
         Config {
             networks,
-            stops,
-            refresh_secs: env!("CFG_REFRESH_SECS").parse().unwrap_or(30),
-            max_departures: env!("CFG_MAX_DEPARTURES").parse::<u8>().unwrap_or(6).clamp(1, MAX_ROWS),
+            stops: settings::STOP_KEYS.iter().filter_map(|k| Stop::parse(get(k))).collect(),
+            refresh_secs: get("REFRESH_SECS").parse().unwrap_or(30),
+            max_departures: get("MAX_DEPARTURES").parse::<u8>().unwrap_or(6).clamp(1, MAX_ROWS),
+            blink_mins: get("BLINK_MINS").parse().unwrap_or(5),
         }
     }
 }

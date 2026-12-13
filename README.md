@@ -8,7 +8,7 @@ Schede supportate:
 
 | Comando | Scheda | Display |
 |---|---|---|
-| `cargo c3` | ESP32-C3 con OLED 0,42" integrato | SSD1306 72x40, I2C SDA=5 SCL=6 |
+| `cargo c3` | ESP32-C3 con OLED 0,42" integrato | SSD1306 72x40, I2C SDA=5 SCL=6; BOOT = GPIO9 |
 | `cargo s3` | Waveshare ESP32-S3-Touch-LCD-2 | ST7789 320x240, SPI |
 
 ## Configurazione
@@ -29,6 +29,24 @@ L'ora arriva da NTP (`pool.ntp.org`) all'avvio e ogni 6 ore.
 Viene letto in compilazione (`build.rs`, stesso sistema di cronotermo): dopo una modifica
 si ricompila e si riflasha. Gli errori (es. numero di palina non valido) fermano la
 compilazione. Per un altro file: `DEVICE_ENV=altro.env cargo c3`.
+
+## Pagina web
+
+Con la scheda collegata al Wi-Fi, premi **BOOT**: per 10 secondi il display mostra
+l'indirizzo IP. Aprilo nel browser (es. `http://192.168.1.96`) per cambiare paline, linee,
+orari, aggiornamento, passaggi per palina, soglia del lampeggio e reti Wi-Fi.
+
+- **Salva:** controlla i valori (stesse regole di `device.env`), li salva in flash e li
+  applica subito. Se cambiano le reti Wi-Fi la scheda si riavvia. Password vuota = invariata.
+- **Scarica la configurazione:** file `pullman-config.env` nello stesso formato di
+  `device.env`, senza reti Wi-Fi e password.
+- **Ripristina:** carica un file di backup; si aggiornano solo le chiavi presenti nel file,
+  reti Wi-Fi e password escluse anche se ci sono.
+
+Quanto salvato dalla pagina resta valido anche riflashando il firmware, finché `device.env`
+non cambia: se si flasha un `device.env` diverso, vale quello (per tornare alle impostazioni
+della pagina, ricarica un backup). La configurazione sta nella partizione `config` di
+`partitions.csv`.
 
 ## Compilare e flashare
 

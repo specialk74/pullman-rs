@@ -35,13 +35,17 @@ use esp_radio::wifi::{
     sta::StationConfig,
 };
 use mbedtls_rs::Tls;
+use embassy_futures::select::{Either, select};
 use pullman_rs::{
-    config::{Config, Stop},
+    config::{self, Config, Stop},
     display::{self, Screen},
     gtt::{self, Board},
     https,
+    settings,
     sntp,
+    storage,
     timeutil,
+    web,
 };
 use static_cell::StaticCell;
 use tinyrlibc as _;
@@ -137,7 +141,30 @@ async fn main(spawner: Spawner) -> ! {
     }
     display::show_message("Pullman GTT", &["Avvio..."], false);
 
-    let cfg = Config::compiled();
+    // --- Configurazione: quella salvata dalla pagina web, se device.env non è cambiato ---
+    let mut flash = esp_hal::flash::Flash::new(p.FLASH, Default::default()).expect("flash");
+    let compiled = config::compiled_settings();
+    let base = settings::fingerprint(&compiled);
+    let current = match storage::load(&mut flash) {
+        Ok(Some((b, saved))) if b == base => {
+            println!("Configurazione: quella salvata dalla pagina web");
+            saved
+        }
+        Ok(Some(_)) => {
+            println!("Configurazione: device.env è cambiato dall'ultimo salvataggio, uso device.env");
+            compiled
+        }
+        Ok(None) => {
+            println!("Configurazione: device.env");
+            compiled
+        }
+        Err(e) => {
+            println!("Lettura della configurazione salvata fallita ({e:?}): uso device.env");
+            compiled
+        }
+    };
+    let mut cfg = Config::from_settings(&current);
+    display::set_blink_mins(cfg.blink_mins);
     println!(
         "Paline: {:?}, reti: {:?}",
         cfg.stops,
@@ -158,25 +185,47 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         Interface::station(),
         embassy_net::Config::dhcpv4(Default::default()),
-        mk_static!(StackResources<5>, StackResources::new()),
+        mk_static!(StackResources<6>, StackResources::new()),
         seed,
     );
     spawner.spawn(wifi_task(controller, cfg.networks.clone()).unwrap());
     spawner.spawn(net_task(runner).unwrap());
+    spawner.spawn(web::web_task(stack, flash, current, base).unwrap());
+
+    // --- Tasto BOOT: mostra l'indirizzo IP (per aprire la pagina web) ---
+    {
+        use esp_hal::gpio::{Input, InputConfig, Pull};
+        #[cfg(feature = "esp32s3")]
+        let pin = p.GPIO0;
+        #[cfg(feature = "esp32c3")]
+        let pin = p.GPIO9;
+        let button = Input::new(pin, InputConfig::default().with_pull(Pull::Up));
+        spawner.spawn(button_task(button, stack).unwrap());
+    }
 
     // --- Aggiornamento periodico dei passaggi ---
     let ssids = cfg.networks.iter().map(|(s, _)| format!("\"{s}\"")).collect::<Vec<_>>().join(" o ");
     let connecting = format!("Connessione a {ssids}...");
-    let refresh = Duration::from_secs(cfg.refresh_secs as u64);
-    let retry = Duration::from_secs(15).min(refresh);
     let mut last: Option<(Vec<Board>, Option<i64>)> = None;
     // Ora corrente: (Unix UTC, istante locale in cui era valida), da NTP o da GTT.
     let mut clock: Option<(i64, Instant)> = None;
     let mut ntp_synced: Option<Instant> = None;
     // Paline attive all'ultimo giro (per segnalare i cambi sul log).
     let mut prev_active: Option<Vec<usize>> = None;
+    // Configurazione nuova dalla pagina web, da applicare al prossimo giro.
+    let mut new_cfg: Option<Config> = None;
 
     loop {
+        if let Some(c) = new_cfg.take() {
+            println!("Nuova configurazione dalla pagina web: paline {:?}", c.stops);
+            cfg = c;
+            display::set_blink_mins(cfg.blink_mins);
+            prev_active = None;
+            last = None;
+        }
+        let refresh = Duration::from_secs(cfg.refresh_secs as u64);
+        let retry = Duration::from_secs(15).min(refresh);
+
         if !stack.is_config_up() {
             if last.is_none() && prev_active.as_ref().is_none_or(|a| !a.is_empty()) {
                 display::show_message("Pullman GTT", &[&connecting], false);
@@ -237,7 +286,7 @@ async fn main(spawner: Spawner) -> ! {
 
         if active.is_empty() {
             // Fuori orario: nessuna richiesta, display spento; si ricontrolla ogni 30 s.
-            Timer::after(Duration::from_secs(30)).await;
+            new_cfg = pause(Duration::from_secs(30)).await;
             continue;
         }
 
@@ -258,7 +307,7 @@ async fn main(spawner: Spawner) -> ! {
                         let updated = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
                         show_boards(&boards, clock, updated, None);
                         last = Some((boards, updated));
-                        Timer::after(refresh).await;
+                        new_cfg = pause(refresh).await;
                         continue;
                     }
                     Err(e) => {
@@ -277,7 +326,36 @@ async fn main(spawner: Spawner) -> ! {
             Some((boards, updated)) => show_boards(boards, clock, *updated, Some(error)),
             None => display::show_message("Errore", &[error, "Riprovo tra poco."], true),
         }
-        Timer::after(retry).await;
+        new_cfg = pause(retry).await;
+    }
+}
+
+/// Attende `d`, o meno se arriva una nuova configurazione dalla pagina web.
+async fn pause(d: Duration) -> Option<Config> {
+    match select(Timer::after(d), web::CONFIG_UPDATE.wait()).await {
+        Either::First(()) => None,
+        Either::Second(c) => Some(c),
+    }
+}
+
+/// Tasto BOOT: mostra per 10 secondi l'indirizzo IP della scheda (e della pagina web).
+#[embassy_executor::task]
+async fn button_task(button: esp_hal::gpio::Input<'static>, stack: embassy_net::Stack<'static>) {
+    loop {
+        if button.is_low() {
+            match stack.config_v4() {
+                Some(c) => {
+                    let ip = format!("{}", c.address.address());
+                    println!("Indirizzo IP: {ip} (pagina web http://{ip})");
+                    display::show_overlay("Indirizzo IP", &[&ip], Duration::from_secs(10));
+                }
+                None => display::show_overlay("Indirizzo IP", &["Wi-Fi non", "connesso"], Duration::from_secs(10)),
+            }
+            while button.is_low() {
+                Timer::after(Duration::from_millis(50)).await;
+            }
+        }
+        Timer::after(Duration::from_millis(50)).await;
     }
 }
 

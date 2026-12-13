@@ -12,11 +12,11 @@ c3       = "run --release --features esp32c3 --target riscv32imc-unknown-none-el
 build-c3 = "build --release --features esp32c3 --target riscv32imc-unknown-none-elf"
 
 [target.xtensa-esp32s3-none-elf]
-runner    = "espflash flash --monitor --chip esp32s3"
+runner    = "espflash flash --monitor --chip esp32s3 --partition-table partitions.csv"
 rustflags = ["-C", "link-arg=-nostartfiles"]
 
 [target.riscv32imc-unknown-none-elf]
-runner    = "espflash flash --monitor --chip esp32c3"
+runner    = "espflash flash --monitor --chip esp32c3 --partition-table partitions.csv"
 # per avere i backtrace (esp-backtrace)
 rustflags = ["-C", "force-frame-pointers"]
 

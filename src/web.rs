@@ -1,0 +1,366 @@
+//! Pagina web di configurazione, raggiungibile all'indirizzo IP della scheda (porta 80).
+//!
+//! - `GET /`: modulo con tutte le impostazioni (le password Wi-Fi non vengono mostrate:
+//!   un campo password vuoto lascia quella salvata)
+//! - `POST /save`: controlla, salva in flash e applica subito; se cambiano le reti Wi-Fi,
+//!   la scheda si riavvia
+//! - `GET /config.env`: backup delle impostazioni, senza reti Wi-Fi e password
+//! - `POST /upload`: ripristino da un backup: aggiorna solo le chiavi presenti nel file,
+//!   reti Wi-Fi e password escluse
+
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use embassy_net::{Stack, tcp::TcpSocket};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
+use embassy_time::{Duration, Timer};
+use embedded_io_async::Write;
+use esp_bootloader_esp_idf::partitions::FlashStorage;
+use esp_println::println;
+
+use crate::{
+    config::Config,
+    settings::{self, KEYS, STOP_KEYS, Settings, WIFI_KEYS},
+    storage,
+};
+
+/// Nuova configurazione da applicare (la riceve il ciclo principale).
+pub static CONFIG_UPDATE: Signal<CriticalSectionRawMutex, Config> = Signal::new();
+
+const MAX_HEADER: usize = 2048;
+const MAX_BODY: usize = 8192;
+
+struct Request {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+/// Esito da mostrare in cima alla pagina: (testo, è un errore).
+type Notice = Option<(String, bool)>;
+
+#[embassy_executor::task]
+pub async fn web_task(stack: Stack<'static>, mut flash: FlashStorage<'static>, mut current: Settings, base: u32) {
+    let mut rx = [0u8; 2048];
+    let mut tx = [0u8; 2048];
+    loop {
+        let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+        socket.set_timeout(Some(Duration::from_secs(10)));
+        if socket.accept(80).await.is_err() {
+            continue;
+        }
+        let mut reboot = false;
+        if let Some(req) = read_request(&mut socket).await {
+            println!("Web: {} {}", req.method, req.path);
+            let path = req.path.split('?').next().unwrap_or("");
+            let _ = match (req.method.as_str(), path) {
+                ("GET", "/") => send_page(&mut socket, &current, None).await,
+                ("GET", "/config.env") => {
+                    let body = format!(
+                        "# Configurazione Pullman GTT (senza reti Wi-Fi e password)\n{}",
+                        settings::to_text(&current, false)
+                    );
+                    respond(
+                        &mut socket,
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        "Content-Disposition: attachment; filename=\"pullman-config.env\"\r\n",
+                        body.as_bytes(),
+                    )
+                    .await
+                }
+                ("POST", "/save") => {
+                    let form = parse_form(&req.body);
+                    let candidate = from_form(&current, &form);
+                    let (notice, shown, r) = apply(&mut flash, base, &mut current, candidate, None);
+                    reboot = r;
+                    send_page(&mut socket, &shown, notice).await
+                }
+                ("POST", "/upload") => {
+                    let form = parse_form(&req.body);
+                    let text = form.iter().find(|(k, _)| k == "file").map(|(_, v)| v.as_str()).unwrap_or("");
+                    match settings::parse(text) {
+                        Err(e) => send_page(&mut socket, &current, Some((format!("File non valido: {e}"), true))).await,
+                        Ok(parsed) if parsed.is_empty() => {
+                            send_page(&mut socket, &current, Some(("Il file non contiene impostazioni.".into(), true))).await
+                        }
+                        Ok(parsed) => {
+                            let mut candidate = current.clone();
+                            let (updated, ignored) = settings::merge_backup(&mut candidate, parsed);
+                            let mut note = format!("Dal file: {} valori ({}).", updated.len(), updated.join(", "));
+                            if !ignored.is_empty() {
+                                note.push_str(" Reti Wi-Fi e password nel file ignorate.");
+                            }
+                            let (notice, shown, r) = apply(&mut flash, base, &mut current, candidate, Some(note));
+                            reboot = r;
+                            send_page(&mut socket, &shown, notice).await
+                        }
+                    }
+                }
+                _ => respond(&mut socket, "404 Not Found", "text/plain", "", b"Pagina non trovata").await,
+            };
+        }
+        let _ = socket.flush().await;
+        socket.close();
+        Timer::after(Duration::from_millis(100)).await;
+        socket.abort();
+        if reboot {
+            println!("Reti Wi-Fi cambiate: riavvio");
+            Timer::after(Duration::from_secs(1)).await;
+            esp_hal::system::software_reset();
+        }
+    }
+}
+
+/// Controlla `candidate`; se valida e diversa dalla attuale la salva e la applica.
+/// Restituisce l'esito, le impostazioni da mostrare e se serve riavviare.
+fn apply(
+    flash: &mut FlashStorage<'static>,
+    base: u32,
+    current: &mut Settings,
+    candidate: Settings,
+    note: Option<String>,
+) -> (Notice, Settings, bool) {
+    let candidate = settings::with_defaults(candidate);
+    let prefix = note.map(|n| n + " ").unwrap_or_default();
+    if let Err(e) = settings::validate(&candidate) {
+        // Si mostrano i valori inseriti, così si corregge senza riscrivere tutto.
+        return (Some((format!("{prefix}Non salvato: {e}"), true)), candidate, false);
+    }
+    if candidate == *current {
+        return (Some((format!("{prefix}Nessuna modifica."), false)), candidate, false);
+    }
+    if let Err(e) = storage::save(flash, base, &candidate) {
+        println!("Salvataggio in flash fallito: {e:?}");
+        return (Some((format!("{prefix}Errore di scrittura nella flash."), true)), candidate, false);
+    }
+    let wifi_changed = WIFI_KEYS.iter().any(|k| candidate.get(*k) != current.get(*k));
+    *current = candidate.clone();
+    CONFIG_UPDATE.signal(Config::from_settings(&candidate));
+    let msg = if wifi_changed {
+        "Salvato. Reti Wi-Fi cambiate: la scheda si riavvia."
+    } else {
+        "Salvato e applicato."
+    };
+    (Some((format!("{prefix}{msg}"), false)), candidate, wifi_changed)
+}
+
+/// Impostazioni dai campi del modulo (le chiavi assenti restano come sono).
+fn from_form(current: &Settings, form: &[(String, String)]) -> Settings {
+    let field = |k: &str| form.iter().find(|(n, _)| n == k).map(|(_, v)| v.trim().to_string());
+    let mut s = current.clone();
+    for (k, _) in KEYS {
+        if STOP_KEYS.contains(k) {
+            if let (Some(num), Some(lines), Some(hours)) =
+                (field(&format!("{k}_num")), field(&format!("{k}_lines")), field(&format!("{k}_hours")))
+            {
+                let v = if num.is_empty() && lines.is_empty() && hours.is_empty() {
+                    String::new()
+                } else {
+                    format!("{num} | {lines} | {hours}")
+                };
+                s.insert(k.to_string(), v);
+            }
+        } else if k.starts_with("WIFI_PASSWORD") {
+            // vuota = invariata
+            if let Some(v) = field(k).filter(|v| !v.is_empty()) {
+                s.insert(k.to_string(), v);
+            }
+        } else if let Some(v) = field(k) {
+            s.insert(k.to_string(), v);
+        }
+    }
+    // Rete di riserva tolta: via anche la sua password.
+    if s.get("WIFI_SSID2").is_none_or(|v| v.is_empty()) {
+        s.insert("WIFI_PASSWORD2".into(), String::new());
+    }
+    s
+}
+
+async fn read_request(socket: &mut TcpSocket<'_>) -> Option<Request> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 512];
+    let header_end = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+        if buf.len() > MAX_HEADER {
+            return None;
+        }
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = core::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let method = first.next()?.to_string();
+    let path = first.next()?.to_string();
+    let content_length = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_BODY {
+        return None;
+    }
+    let mut body = buf.split_off(header_end);
+    while body.len() < content_length {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+    Some(Request { method, path, body })
+}
+
+async fn respond(
+    socket: &mut TcpSocket<'_>,
+    status: &str,
+    content_type: &str,
+    extra: &str,
+    body: &[u8],
+) -> Result<(), embassy_net::tcp::Error> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra}Connection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await?;
+    socket.write_all(body).await
+}
+
+async fn send_page(socket: &mut TcpSocket<'_>, s: &Settings, notice: Notice) -> Result<(), embassy_net::tcp::Error> {
+    let html = page(s, notice);
+    respond(socket, "200 OK", "text/html; charset=utf-8", "", html.as_bytes()).await
+}
+
+/// `application/x-www-form-urlencoded` -> coppie (nome, valore).
+fn parse_form(body: &[u8]) -> Vec<(String, String)> {
+    body.split(|&b| b == b'&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let mut it = pair.splitn(2, |&b| b == b'=');
+            let k = url_decode(it.next().unwrap_or(b""));
+            let v = url_decode(it.next().unwrap_or(b""));
+            (k, v)
+        })
+        .collect()
+}
+
+fn url_decode(s: &[u8]) -> String {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < s.len() => match (hex(s[i + 1]), hex(s[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push(h * 16 + l);
+                    i += 2;
+                }
+                _ => out.push(b'%'),
+            },
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn page(s: &Settings, notice: Notice) -> String {
+    let get = |k: &str| esc(s.get(k).map(String::as_str).unwrap_or(""));
+    let mut h = String::with_capacity(8192);
+    h.push_str(concat!(
+        "<!DOCTYPE html><html lang=it><head><meta charset=utf-8>",
+        "<meta name=viewport content='width=device-width,initial-scale=1'>",
+        "<title>Pullman GTT</title><style>",
+        "body{font-family:system-ui,sans-serif;max-width:46rem;margin:1rem auto;padding:0 1rem;color:#222}",
+        "h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:1.6rem;border-bottom:1px solid #ccc}",
+        "label{display:block;margin:.5rem 0 .1rem;font-size:.9rem;color:#555}",
+        "input{font-size:1rem;padding:.35rem;box-sizing:border-box;width:100%}",
+        "table{width:100%;border-collapse:collapse}td,th{padding:.2rem;text-align:left;font-size:.9rem}",
+        ".n{width:5.5rem}.l{width:8rem}button{font-size:1rem;padding:.5rem 1.2rem;margin-top:1rem}",
+        ".ok,.err{padding:.6rem;border-radius:4px}.ok{background:#e3f4e1}.err{background:#fbe3e1}",
+        "small{color:#666}</style></head><body><h1>Pullman GTT</h1>",
+    ));
+    if let Some((msg, error)) = notice {
+        h.push_str(&format!("<p class={}>{}</p>", if error { "err" } else { "ok" }, esc(&msg)));
+    }
+
+    h.push_str("<form method=post action=/save><h2>Paline</h2><table><tr><th>Numero</th><th>Linee</th><th>Orari</th></tr>");
+    for k in STOP_KEYS {
+        let v = s.get(*k).map(String::as_str).unwrap_or("");
+        let mut parts = v.split('|').map(str::trim);
+        let (num, lines, hours) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        h.push_str(&format!(
+            "<tr><td class=n><input name={k}_num value='{}' inputmode=numeric></td>\
+             <td class=l><input name={k}_lines value='{}' placeholder=tutte></td>\
+             <td><input name={k}_hours value='{}' placeholder=sempre></td></tr>",
+            esc(num),
+            esc(lines),
+            esc(hours)
+        ));
+    }
+    h.push_str(concat!(
+        "</table><small>Numero: quello scritto sulla fermata. Linee: separate da virgola, vuoto = tutte. ",
+        "Orari: es. <code>Lun-Sab 07:30-09:00</code>, più fasce separate da virgola, vuoto = sempre. ",
+        "Fuori orario la palina non viene chiesta a GTT né mostrata. Riga vuota = palina non usata.</small>",
+        "<h2>Display</h2>",
+    ));
+    h.push_str(&format!(
+        "<label>Aggiornamento ogni (secondi, 20-600)</label><input name=REFRESH_SECS type=number min=20 max=600 value='{}'>\
+         <label>Passaggi per palina (1-8)</label><input name=MAX_DEPARTURES type=number min=1 max=8 value='{}'>\
+         <label>Minuti mancanti lampeggianti da (0-30, 0 = mai)</label><input name=BLINK_MINS type=number min=0 max=30 value='{}'>",
+        get("REFRESH_SECS"),
+        get("MAX_DEPARTURES"),
+        get("BLINK_MINS")
+    ));
+    h.push_str("<h2>Wi-Fi</h2><small>Cambiando le reti la scheda si riavvia. Password vuota = invariata.</small>");
+    for (n, ssid, pw) in [("Rete", "WIFI_SSID", "WIFI_PASSWORD"), ("Rete di riserva", "WIFI_SSID2", "WIFI_PASSWORD2")] {
+        h.push_str(&format!(
+            "<label>{n}</label><input name={ssid} value='{}' maxlength=32>\
+             <label>Password {}</label><input name={pw} type=password placeholder=invariata autocomplete=off>",
+            get(ssid),
+            if n == "Rete" { "" } else { "di riserva" }
+        ));
+    }
+    h.push_str("<button>Salva</button></form>");
+
+    h.push_str(concat!(
+        "<h2>Backup</h2><p><a href=/config.env download>Scarica la configurazione</a> ",
+        "<small>(senza reti Wi-Fi e password)</small></p>",
+        "<form method=post action=/upload id=up><label>Ripristina da un file di backup ",
+        "(si aggiornano solo i valori presenti nel file; reti Wi-Fi e password ignorate)</label>",
+        "<input type=file id=f accept='.env,.txt,text/plain'>",
+        "<textarea name=file id=t hidden></textarea>",
+        "<button type=button onclick='up()'>Carica</button></form>",
+        "<script>async function up(){const f=document.getElementById('f').files[0];",
+        "if(!f){alert('Scegli un file');return}",
+        "document.getElementById('t').value=await f.text();document.getElementById('up').submit()}</script>",
+        "</body></html>",
+    ));
+    h
+}

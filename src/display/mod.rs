@@ -8,7 +8,9 @@ use alloc::{
     vec::Vec,
 };
 
-use embassy_futures::select::{Either, select};
+use core::sync::atomic::{AtomicU8, Ordering};
+
+use embassy_futures::select::{Either3, select3};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embassy_time::{Duration, Instant, Timer};
 
@@ -21,8 +23,12 @@ pub mod oled;
 
 /// Ogni quanto si passa alla palina successiva, se ce n'è più di una.
 const PAGE_SECS: u64 = 10;
-/// Con questi minuti (o meno) all'arrivo, i minuti mancanti lampeggiano.
-pub const BLINK_MINS: i64 = 5;
+/// Con questi minuti (o meno) all'arrivo i minuti mancanti lampeggiano; 0 = mai.
+static BLINK_MINS: AtomicU8 = AtomicU8::new(5);
+
+pub fn set_blink_mins(mins: u8) {
+    BLINK_MINS.store(mins, Ordering::Relaxed);
+}
 /// Mezzo periodo del lampeggio.
 const BLINK_MS: u64 = 500;
 
@@ -48,6 +54,13 @@ pub enum Screen {
 }
 
 static SCREEN: Signal<CriticalSectionRawMutex, Screen> = Signal::new();
+/// Messaggio temporaneo sopra la schermata corrente (es. indirizzo IP col tasto BOOT).
+static OVERLAY: Signal<CriticalSectionRawMutex, (String, Vec<String>, Duration)> = Signal::new();
+
+/// Mostra un messaggio per `duration`, poi torna la schermata di prima (anche se era spenta).
+pub fn show_overlay(title: &str, lines: &[&str], duration: Duration) {
+    OVERLAY.signal((title.to_string(), lines.iter().map(|l| l.to_string()).collect(), duration));
+}
 
 pub fn show(screen: Screen) {
     SCREEN.signal(screen);
@@ -87,9 +100,10 @@ pub(crate) trait Renderer {
     }
 }
 
-/// Passaggio imminente: mancano [`BLINK_MINS`] minuti o meno (o è già "ora").
+/// Passaggio imminente: mancano `BLINK_MINS` minuti o meno (o è già "ora").
 pub fn is_soon(departure: i64, now: i64) -> bool {
-    (departure - now).div_euclid(60) <= BLINK_MINS
+    let mins = BLINK_MINS.load(Ordering::Relaxed) as i64;
+    mins > 0 && (departure - now).div_euclid(60) <= mins
 }
 
 /// Ciclo del task del display: riceve le schermate, ruota le pagine, ridisegna solo
@@ -100,9 +114,11 @@ pub(crate) async fn run(mut r: impl Renderer) -> ! {
     let mut page_started = Instant::now();
     let mut last_key: Option<(usize, i64)> = None;
     let mut last_blink_off = false;
+    let mut overlay_until: Option<Instant> = None;
 
     loop {
-        if let Either::First(new) = select(SCREEN.wait(), Timer::after(Duration::from_millis(BLINK_MS / 2))).await {
+        match select3(SCREEN.wait(), OVERLAY.wait(), Timer::after(Duration::from_millis(BLINK_MS / 2))).await {
+            Either3::First(new) => {
             let keep_page = matches!((&screen, &new), (Some(Screen::Boards { boards: a, .. }), Screen::Boards { boards: b, .. }) if a.len() == b.len());
             if !keep_page {
                 page = 0;
@@ -110,6 +126,20 @@ pub(crate) async fn run(mut r: impl Renderer) -> ! {
             }
             screen = Some(new);
             last_key = None;
+            }
+            Either3::Second((title, lines, duration)) => {
+                r.message(&title, &lines, false);
+                overlay_until = Some(Instant::now() + duration);
+            }
+            Either3::Third(()) => {}
+        }
+
+        if let Some(until) = overlay_until {
+            if Instant::now() < until {
+                continue;
+            }
+            overlay_until = None;
+            last_key = None; // torna la schermata di prima
         }
 
         match &screen {
