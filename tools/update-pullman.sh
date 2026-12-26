@@ -13,6 +13,10 @@
 # Al primo problema si ferma e avvisa su Telegram (se configurato); quella versione non
 # viene ritentata su quella scheda finché non esce la prossima.
 #
+# Anche questo script viaggia nella release: se quello della release è diverso (e senza
+# errori di sintassi) lo sostituisce, e vale dal giro successivo. Va copiato a mano solo la
+# prima volta.
+#
 # Uso: ~/pullman/update-pullman.sh [--auto]   (--auto: da cron, tace se non c'è niente)
 #
 # Installazione sul Pi (una volta):
@@ -84,12 +88,30 @@ if [[ ! -f $release/SHA256SUMS ]]; then
         curl -fsSL -m 300 -o "$tmp/$f" "$GITHUB_DOWNLOAD/$GITHUB_REPO/releases/download/v$FW/$f" \
             || { log "download di $f della release $FW non riuscito"; exit 1; }
     done
+    # lo script c'è nelle release più nuove; se SHA256SUMS lo elenca, il controllo sotto
+    # fallisce anche quando il download non riesce
+    curl -fsSL -m 60 -o "$tmp/update-pullman.sh" \
+        "$GITHUB_DOWNLOAD/$GITHUB_REPO/releases/download/v$FW/update-pullman.sh" 2>/dev/null \
+        || rm -f "$tmp/update-pullman.sh"
     (cd "$tmp" && sha256sum -c --quiet SHA256SUMS) || { log "checksum della release $FW sbagliato"; exit 1; }
     mv "$tmp" "$release"
     trap - EXIT
     log "scaricata la release $FW"
     # si tengono solo le ultime 3
     ls -1d "$FIRMWARE_DIR"/[0-9]* 2>/dev/null | sort -V | head -n -3 | xargs -r rm -rf
+fi
+
+# --- Questo script, dalla release (già controllato con SHA256SUMS) ----------------------
+# mv sostituisce il file senza toccare quello che bash sta eseguendo: vale dal prossimo giro
+new_script=$release/update-pullman.sh
+if [[ -f $new_script ]] && ! cmp -s "$new_script" "$DIR/update-pullman.sh"; then
+    if bash -n "$new_script"; then
+        cp "$new_script" "$DIR/update-pullman.sh.new" && chmod 755 "$DIR/update-pullman.sh.new" \
+            && mv "$DIR/update-pullman.sh.new" "$DIR/update-pullman.sh" \
+            && log "script aggiornato con quello della release $FW"
+    else
+        log "lo script della release $FW ha errori di sintassi: tengo quello di prima"
+    fi
 fi
 
 # "pullman 0.1.7 Ota0 esp32c3 ok" → variabili; falso se non risponde
