@@ -41,6 +41,9 @@ impl HttpsError {
             Self::Dns => "DNS non risponde",
             Self::Connect => "server non raggiungibile",
             Self::Certificate => "certificato non valido",
+            // Connessione caduta o troppo lenta durante lo scambio (Wi-Fi debole): non è
+            // un problema di TLS vero e proprio.
+            Self::Tls(SessionError::Io(_)) => "rete instabile (timeout)",
             Self::Tls(_) => "errore TLS",
             Self::TooLarge => "risposta troppo grande",
             Self::BadResponse => "risposta non valida",

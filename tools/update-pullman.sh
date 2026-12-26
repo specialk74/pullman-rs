@@ -35,6 +35,20 @@ GITHUB_REPO=${GITHUB_REPO:-specialk74/pullman-rs}
 NOTIFY_SUCCESS=${NOTIFY_SUCCESS:-0}
 GITHUB_API=${GITHUB_API:-https://api.github.com}
 GITHUB_DOWNLOAD=${GITHUB_DOWNLOAD:-https://github.com}
+# Token GitHub facoltativo, di sola lettura, comune a tutte le app del Pi: le API di GitHub
+# senza token concedono 60 richieste l'ora per indirizzo, e gli script delle app (ogni 5
+# minuti) le esaurivano. Con il token sono 5000. Senza token, o se GitHub lo rifiuta, la
+# richiesta riparte anonima come prima.
+GITHUB_TOKEN_FILE=${GITHUB_TOKEN_FILE:-$HOME/.config/github-token}
+GITHUB_TOKEN=$([[ -r $GITHUB_TOKEN_FILE ]] && tr -d ' \r\n' < "$GITHUB_TOKEN_FILE" || true)
+# curl verso le API di GitHub; il token passa da un file descriptor, non dagli argomenti
+# (che sul Pi chiunque vede con ps)
+gh_api() {
+    if [[ -n $GITHUB_TOKEN ]] && curl -H @<(printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN") "$@"; then
+        return 0
+    fi
+    curl "$@"
+}
 FIRMWARE_DIR=$DIR/firmware
 STATE_DIR=$DIR/.stato
 [[ -n $BOARDS ]] || exit 0
@@ -58,7 +72,7 @@ flock -n 8 || { [[ $AUTO == 1 ]] && exit 0; echo "Un altro aggiornamento è in c
 mkdir -p "$STATE_DIR" "$FIRMWARE_DIR"
 
 # --- Ultima release su GitHub, scaricata una volta sola -------------------------------
-info=$(curl -fsS -m 30 "$GITHUB_API/repos/$GITHUB_REPO/releases/latest") \
+info=$(gh_api -fsS -m 30 "$GITHUB_API/repos/$GITHUB_REPO/releases/latest") \
     || { say "GitHub non risponde"; exit 0; }
 FW=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))' <<<"$info")
 [[ $FW =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { log "versione della release non valida: $FW"; exit 1; }

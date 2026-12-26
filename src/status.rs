@@ -135,22 +135,35 @@ fn json_str(s: &str) -> String {
 /// Passaggi in JSON, per Home Assistant e simili (`GET /departures.json`):
 ///
 /// ```json
-/// {"active":true,"updated_secs_ago":12,"stops":[{"stop":"903","unknown":false,
+/// {"active":true,"ok":true,"error":null,"updated_secs_ago":12,"stops":[{"stop":"903","unknown":false,
 ///   "departures":[{"line":"35","destination":"Piazza Castello","time":"18:45",
 ///   "minutes":3,"realtime":true}]}]}
 /// ```
 ///
-/// `active` è falso fuori orario (`stops` vuoto); `minutes` è negativo per un passaggio
+/// `active` è falso fuori orario (`stops` vuoto); `ok` è falso se l'ultima richiesta a GTT
+/// è fallita (`error` dice perché; i passaggi sono gli ultimi ricevuti); `minutes` è negativo per un passaggio
 /// appena avvenuto, `null` se l'ora non è nota.
 pub fn departures_json() -> String {
     let snapshot = critical_section::with(|cs| BOARDS.borrow_ref(cs).clone());
     let s = get();
     let updated = s.last_ok.map(|(at, _)| format!("{}", at.elapsed().as_secs())).unwrap_or_else(|| "null".into());
+    // Dati aggiornati: l'ultima richiesta a GTT è riuscita (nessun errore dopo l'ultimo
+    // aggiornamento). Altrimenti `error` dice perché e i minuti vengono da dati vecchi.
+    let error = match (&s.last_error, s.last_ok) {
+        (Some((at_err, e)), Some((at_ok, _))) if *at_err > at_ok => Some(e.as_str()),
+        (Some((_, e)), None) => Some(e.as_str()),
+        _ => None,
+    };
+    let head = format!(
+        "\"ok\":{},\"error\":{},\"updated_secs_ago\":{updated}",
+        error.is_none(),
+        error.map(json_str).unwrap_or_else(|| "null".into())
+    );
     let Some((boards, clock)) = snapshot else {
-        return format!("{{\"active\":false,\"updated_secs_ago\":{updated},\"stops\":[]}}");
+        return format!("{{\"active\":false,{head},\"stops\":[]}}");
     };
     let now = clock.map(|(t, at)| t + at.elapsed().as_secs() as i64);
-    let mut out = format!("{{\"active\":true,\"updated_secs_ago\":{updated},\"stops\":[");
+    let mut out = format!("{{\"active\":true,{head},\"stops\":[");
     for (i, b) in boards.iter().enumerate() {
         if i > 0 {
             out.push(',');

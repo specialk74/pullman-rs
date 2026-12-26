@@ -44,6 +44,12 @@ rest:
           {% set d = (s[0].departures if s else []) | selectattr('line', 'eq', '81') | list %}
           {{ d[0].minutes if d and d[0].minutes is not none else none }}
     binary_sensor:
+      # Il tabellone non riceve dati aggiornati da GTT (l'ultima richiesta è fallita):
+      # i minuti vengono da dati vecchi (il motivo è in "error" del JSON).
+      - name: "Bus problema GTT"
+        unique_id: pullman_bus_problema_gtt
+        device_class: problem
+        value_template: "{{ value_json.ok is defined and not value_json.ok }}"
       # Il prossimo passaggio è in tempo reale (GPS) o solo da orario programmato
       - name: "Bus 35 tempo reale"
         unique_id: pullman_bus_35_tempo_reale
@@ -77,16 +83,21 @@ automation:
           linea: "{{ trigger.id }}"
           m: "{{ states('sensor.bus_' ~ linea ~ '_minuti') | int(-99) }}"
           circa: "{{ '' if is_state('binary_sensor.bus_' ~ linea ~ '_tempo_reale', 'on') else 'circa ' }}"
+          # tabellone irraggiungibile, oppure senza dati aggiornati da GTT
+          irraggiungibile: "{{ states('binary_sensor.bus_problema_gtt') in ['unavailable', 'unknown'] }}"
+          problema: "{{ is_state('binary_sensor.bus_problema_gtt', 'on') }}"
       - action: notify.alexa_media
         data:
           target: media_player.salone
           message: >
-            {% if m == -99 %}Adesso non ci sono passaggi del {{ linea }}: niente avviso.
+            {% if irraggiungibile %}Non riesco a contattare il tabellone dei bus: non so quando arriva il {{ linea }}.
+            {% elif problema %}Il tabellone ha problemi di comunicazione con il server GTT: non so quando arriva il {{ linea }}. Riprova tra qualche minuto.
+            {% elif m == -99 %}Adesso non ci sono passaggi del {{ linea }}: niente avviso.
             {% elif m <= 0 %}Il {{ linea }} sta arrivando.
             {% else %}Il {{ linea }} arriva tra {{ circa }}{{ m }} {{ 'minuto' if m == 1 else 'minuti' }}. Ti avviso.{% endif %}
           data:
             type: announce
-      - if: "{{ m <= 0 }}"
+      - if: "{{ irraggiungibile or problema or m <= 0 }}"
         then:
           - action: input_boolean.turn_off
             target:
@@ -111,11 +122,28 @@ automation:
           linea: "{{ trigger.id }}"
           m: "{{ trigger.to_state.state | int(-99) }}"
           prima: "{{ trigger.from_state.state | int(99) }}"
+          irraggiungibile: "{{ trigger.to_state.state == 'unavailable' }}"
+          problema: "{{ is_state('binary_sensor.bus_problema_gtt', 'on') }}"
           circa: "{{ '' if is_state('binary_sensor.bus_' ~ linea ~ '_tempo_reale', 'on') else 'circa ' }}"
           # Arrivato: minuti a zero, oppure il primo della lista è già il bus dopo
           # (minuti che risalgono, o linea sparita) quando mancavano 2 minuti o meno.
           arrivato: "{{ (m != -99 and m <= 0) or (prima <= 2 and (m == -99 or m > prima)) }}"
       - choose:
+          # Dati non più affidabili: lo dice e smette, invece di dare tempi sbagliati.
+          - conditions: "{{ irraggiungibile or problema }}"
+            sequence:
+              - action: notify.alexa_media
+                data:
+                  target: media_player.salone
+                  message: >
+                    {% if irraggiungibile %}Non riesco più a contattare il tabellone dei bus.
+                    {% else %}Il tabellone ha problemi di comunicazione con il server GTT.{% endif %}
+                    Interrompo l'avviso del {{ linea }}.
+                  data:
+                    type: announce
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: "input_boolean.avviso_bus_{{ linea }}"
           - conditions: "{{ arrivato }}"
             sequence:
               - action: notify.alexa_media
